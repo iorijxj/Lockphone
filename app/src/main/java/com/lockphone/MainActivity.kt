@@ -26,11 +26,12 @@ import com.lockphone.ui.LauncherScreen
 import com.lockphone.ui.PinDialog
 import com.lockphone.ui.SettingsScreen
 import com.lockphone.ui.TempUnlockDialog
+import com.lockphone.ui.WhitelistScreen
 import com.lockphone.ui.WizardScreen
 import kotlinx.coroutines.launch
 import java.time.ZoneId
 
-private enum class Screen { LOADING, WIZARD, LAUNCHER, SETTINGS }
+private enum class Screen { LOADING, WIZARD, LAUNCHER, SETTINGS, WHITELIST }
 
 class MainActivity : ComponentActivity() {
     private val repo by lazy { SettingsRepository(applicationContext) }
@@ -60,6 +61,9 @@ class MainActivity : ComponentActivity() {
             val curfewEnabled by repo.curfewEnabled.collectAsState(initial = false)
             val curfewWindows by repo.curfewWindows.collectAsState(initial = emptyList())
             val curfewActive by repo.curfewActive.collectAsState(initial = false)
+            val curfewKillIntervalSec by repo.curfewKillIntervalSec.collectAsState(
+                initial = com.lockphone.data.DEFAULT_KILL_INTERVAL_SEC,
+            )
             val scope = rememberCoroutineScope()
             val allApps = remember { appList.launchableApps() }
 
@@ -112,20 +116,6 @@ class MainActivity : ComponentActivity() {
                     onOpenSettings = { screen = Screen.SETTINGS },
                 )
                 Screen.SETTINGS -> SettingsScreen(
-                    allApps = allApps,
-                    whitelist = whitelist,
-                    onToggle = { pkg, checked ->
-                        scope.launch {
-                            val next = if (checked) whitelist + pkg else whitelist - pkg
-                            repo.setWhitelist(next)
-                            lock.applyPolicies(next)
-                            // 取消白名单后无法再管理其限时，若正挂起则解挂避免永久挂死
-                            if (!checked) {
-                                repo.clearQuotaSuspended(pkg)
-                                lock.setPackageSuspended(pkg, false)
-                            }
-                        }
-                    },
                     onChangePin = { scope.launch { repo.setPin(it) } },
                     onTemporaryExit = {
                         lockPaused.value = true
@@ -150,7 +140,33 @@ class MainActivity : ComponentActivity() {
                     onCurfewWindowAdd = { scope.launch { repo.addCurfewWindow(TimeWindow(8 * 60, 20 * 60)) } },
                     onCurfewWindowUpdate = { index, w -> scope.launch { repo.updateCurfewWindow(index, w) } },
                     onCurfewWindowRemove = { index -> scope.launch { repo.removeCurfewWindow(index) } },
+                    curfewKillIntervalSec = curfewKillIntervalSec,
+                    onCurfewKillIntervalChange = { scope.launch { repo.setCurfewKillIntervalSec(it) } },
                     pinFailures = pinFailures,
+                    onOpenWhitelist = { screen = Screen.WHITELIST },
+                    usageAccessGranted = com.lockphone.time.hasUsageStatsAccess(this@MainActivity),
+                    onOpenUsageAccess = {
+                        startActivity(
+                            Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    },
+                )
+                Screen.WHITELIST -> WhitelistScreen(
+                    allApps = allApps,
+                    whitelist = whitelist,
+                    onToggle = { pkg, checked ->
+                        scope.launch {
+                            val next = if (checked) whitelist + pkg else whitelist - pkg
+                            repo.setWhitelist(next)
+                            lock.applyPolicies(next)
+                            // 取消白名单后无法再管理其限时，若正挂起则解挂避免永久挂死
+                            if (!checked) {
+                                repo.clearQuotaSuspended(pkg)
+                                lock.setPackageSuspended(pkg, false)
+                            }
+                        }
+                    },
                     whitelistQuota = appQuota,
                     usageUsed = usageUsed,
                     quotaSuspended = quotaSuspended,
@@ -168,13 +184,7 @@ class MainActivity : ComponentActivity() {
                             lock.setPackageSuspended(pkg, false)
                         }
                     },
-                    usageAccessGranted = com.lockphone.time.hasUsageStatsAccess(this@MainActivity),
-                    onOpenUsageAccess = {
-                        startActivity(
-                            Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS)
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                    },
+                    onBack = { screen = Screen.SETTINGS },
                 )
             }
         }

@@ -19,9 +19,9 @@ class TimeAccountantTest {
         bonus: Map<String, Int> = emptyMap(),
         suspended: Set<String> = emptySet(),
         quota: Map<String, Int> = mapOf("com.game" to 30),
-        fg: String? = "com.game",
+        active: Set<String> = setOf("com.game"),
         tick: Int = 5,
-    ) = TickInput(now, zone, date, used, bonus, suspended, quota, fg, tick)
+    ) = TickInput(now, zone, date, used, bonus, suspended, quota, active, tick)
 
     @Test
     fun `前台受限应用累加秒数`() {
@@ -39,9 +39,36 @@ class TimeAccountantTest {
     }
 
     @Test
-    fun `无前台应用不计时`() {
-        val out = TimeAccountant.tick(input(fg = null))
+    fun `无活跃应用不计时`() {
+        val out = TimeAccountant.tick(input(active = emptySet()))
         assertFalse(out.changed)
+    }
+
+    @Test
+    fun `多个活跃限时应用同时累加`() {
+        // 前台玩游戏 + 后台放音乐，两者各自累加
+        val out = TimeAccountant.tick(
+            input(
+                used = mapOf("com.game" to 10, "com.music" to 20),
+                quota = mapOf("com.game" to 30, "com.music" to 60),
+                active = setOf("com.game", "com.music"),
+            ),
+        )
+        assertEquals(15, out.usedSeconds["com.game"])
+        assertEquals(25, out.usedSeconds["com.music"])
+    }
+
+    @Test
+    fun `后台播放应用超额也触发挂起`() {
+        val out = TimeAccountant.tick(
+            input(
+                used = mapOf("com.game" to 10, "com.music" to 3599),
+                quota = mapOf("com.game" to 30, "com.music" to 60),
+                active = setOf("com.game", "com.music"),
+            ),
+        )
+        assertEquals(setOf("com.music"), out.toSuspend)
+        assertEquals(15, out.usedSeconds["com.game"])
     }
 
     @Test
@@ -76,21 +103,33 @@ class TimeAccountantTest {
     fun `剩余进入 5 分钟档触发一次预警`() {
         // 配额 30 分钟=1800 秒；已用 1495（剩 305=5min01s，bucket=6），+5 → 剩 300（bucket=5）
         val out = TimeAccountant.tick(input(used = mapOf("com.game" to 1495)))
-        assertEquals("com.game", out.warnPkg)
-        assertEquals(5, out.warnRemainingMin)
+        assertEquals(mapOf("com.game" to 5), out.warns)
     }
 
     @Test
     fun `同一分钟档内不重复预警`() {
         // 已用 1500（剩 300 bucket=5），+5 → 剩 295（bucket=5），档位没变，不预警
         val out = TimeAccountant.tick(input(used = mapOf("com.game" to 1500)))
-        assertNull(out.warnPkg)
+        assertTrue(out.warns.isEmpty())
     }
 
     @Test
     fun `剩余大于 5 分钟不预警`() {
         val out = TimeAccountant.tick(input(used = mapOf("com.game" to 100)))
-        assertNull(out.warnPkg)
+        assertTrue(out.warns.isEmpty())
+    }
+
+    @Test
+    fun `多包同 tick 各自预警`() {
+        // 两个应用同 tick 分别跨入 5 分钟档，都要预警
+        val out = TimeAccountant.tick(
+            input(
+                used = mapOf("com.game" to 1495, "com.music" to 3295),
+                quota = mapOf("com.game" to 30, "com.music" to 60),
+                active = setOf("com.game", "com.music"),
+            ),
+        )
+        assertEquals(mapOf("com.game" to 5, "com.music" to 5), out.warns)
     }
 
     @Test

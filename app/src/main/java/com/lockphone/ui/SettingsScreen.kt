@@ -14,7 +14,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -30,15 +29,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.lockphone.apps.AppEntry
 import com.lockphone.time.TimeWindow
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
-    allApps: List<AppEntry>,
-    whitelist: Set<String>,
-    onToggle: (String, Boolean) -> Unit,
     onChangePin: (String) -> Unit,
     onTemporaryExit: () -> Unit,
     onRelease: () -> Unit,
@@ -53,12 +48,10 @@ fun SettingsScreen(
     onCurfewWindowAdd: () -> Unit,
     onCurfewWindowUpdate: (Int, TimeWindow) -> Unit,
     onCurfewWindowRemove: (Int) -> Unit,
+    curfewKillIntervalSec: Int,
+    onCurfewKillIntervalChange: (Int) -> Unit,
     pinFailures: List<Long>,
-    whitelistQuota: Map<String, Int>,
-    usageUsed: Map<String, Int>,
-    quotaSuspended: Set<String>,
-    onSetQuota: (String, Int?) -> Unit,
-    onAddBonus: (String, Int) -> Unit,
+    onOpenWhitelist: () -> Unit,
     usageAccessGranted: Boolean,
     onOpenUsageAccess: () -> Unit,
 ) {
@@ -111,30 +104,11 @@ fun SettingsScreen(
             onWindowAdd = onCurfewWindowAdd,
             onWindowUpdate = onCurfewWindowUpdate,
             onWindowRemove = onCurfewWindowRemove,
+            killIntervalSec = curfewKillIntervalSec,
+            onKillIntervalChange = onCurfewKillIntervalChange,
         )
-        Text("白名单与限时（勾选后出现在孩子桌面）", modifier = Modifier.padding(vertical = 8.dp))
-        LazyColumn {
-            items(allApps, key = { it.packageName }) { app ->
-                Column(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = app.packageName in whitelist,
-                            onCheckedChange = { onToggle(app.packageName, it) },
-                        )
-                        Text(app.label, modifier = Modifier.weight(1f))
-                    }
-                    if (app.packageName in whitelist) {
-                        AppQuotaControls(
-                            pkg = app.packageName,
-                            quotaMinutes = whitelistQuota[app.packageName],
-                            usedSeconds = usageUsed[app.packageName] ?: 0,
-                            suspended = app.packageName in quotaSuspended,
-                            onSetQuota = onSetQuota,
-                            onAddBonus = onAddBonus,
-                        )
-                    }
-                }
-            }
+        Button(onClick = onOpenWhitelist, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+            Text("白名单与限时管理 ＞")
         }
     }
 
@@ -216,6 +190,8 @@ private fun CurfewSettingsSection(
     onWindowAdd: () -> Unit,
     onWindowUpdate: (Int, TimeWindow) -> Unit,
     onWindowRemove: (Int) -> Unit,
+    killIntervalSec: Int,
+    onKillIntervalChange: (Int) -> Unit,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 8.dp)) {
         Text("限定可用时间段（时段外锁定桌面）", modifier = Modifier.weight(1f))
@@ -233,6 +209,25 @@ private fun CurfewSettingsSection(
         Text("未添加时段 = 全天可用", fontSize = 12.sp, color = Color.Gray, modifier = Modifier.padding(start = 8.dp))
     }
     TextButton(onClick = onWindowAdd) { Text("＋ 添加时段") }
+    KillIntervalRow(killIntervalSec, onKillIntervalChange)
+}
+
+@Composable
+private fun KillIntervalRow(intervalSec: Int, onChange: (Int) -> Unit) {
+    var text by remember(intervalSec) { mutableStateOf(intervalSec.toString()) }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 8.dp)) {
+        Text("锁定期后台清扫间隔（10~300 秒）", fontSize = 13.sp, modifier = Modifier.weight(1f))
+        OutlinedTextField(
+            value = text,
+            onValueChange = {
+                text = it.filter(Char::isDigit).take(3)
+                text.toIntOrNull()?.takeIf { n -> n in 10..300 }?.let(onChange)
+            },
+            label = { Text("秒") },
+            singleLine = true,
+            modifier = Modifier.width(88.dp),
+        )
+    }
 }
 
 @Composable
@@ -272,64 +267,5 @@ private fun CurfewWindowRow(
             modifier = Modifier.width(96.dp),
         )
         TextButton(onClick = onDelete) { Text("删除") }
-    }
-}
-
-@Composable
-private fun AppQuotaControls(
-    pkg: String,
-    quotaMinutes: Int?,
-    usedSeconds: Int,
-    suspended: Boolean,
-    onSetQuota: (String, Int?) -> Unit,
-    onAddBonus: (String, Int) -> Unit,
-) {
-    val limited = quotaMinutes != null
-    var minutesText by remember(pkg) { mutableStateOf(quotaMinutes?.toString() ?: "30") }
-    var bonusText by remember(pkg) { mutableStateOf("") }
-
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 48.dp)) {
-        Text("限时", fontSize = 13.sp, modifier = Modifier.padding(end = 4.dp))
-        Switch(
-            checked = limited,
-            onCheckedChange = { on ->
-                onSetQuota(pkg, if (on) minutesText.toIntOrNull()?.takeIf { it > 0 } ?: 30 else null)
-            },
-        )
-        if (limited) {
-            OutlinedTextField(
-                value = minutesText,
-                onValueChange = {
-                    minutesText = it.filter(Char::isDigit).take(4)
-                    minutesText.toIntOrNull()?.takeIf { n -> n > 0 }?.let { n -> onSetQuota(pkg, n) }
-                },
-                label = { Text("分钟") },
-                singleLine = true,
-                modifier = Modifier.width(100.dp).padding(start = 8.dp),
-            )
-        }
-    }
-    if (limited) {
-        Text(
-            "今日已用 ${usedSeconds / 60} / $quotaMinutes 分" + if (suspended) "（已用完）" else "",
-            fontSize = 12.sp,
-            modifier = Modifier.padding(start = 48.dp),
-        )
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 48.dp)) {
-            OutlinedTextField(
-                value = bonusText,
-                onValueChange = { bonusText = it.filter(Char::isDigit).take(4) },
-                label = { Text("加时") },
-                singleLine = true,
-                modifier = Modifier.width(96.dp),
-            )
-            TextButton(onClick = {
-                bonusText.toIntOrNull()?.takeIf { it > 0 }?.let {
-                    onAddBonus(pkg, it * 60)
-                    bonusText = ""
-                }
-            }) { Text("加时") }
-            TextButton(onClick = { onAddBonus(pkg, 5 * 60) }) { Text("+5分") }
-        }
     }
 }

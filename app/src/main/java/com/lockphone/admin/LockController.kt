@@ -34,6 +34,9 @@ class LockController(private val context: Context) {
         )
         dpm.addUserRestriction(admin, UserManager.DISALLOW_SAFE_BOOT)
         dpm.addUserRestriction(admin, UserManager.DISALLOW_FACTORY_RESET)
+        dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_DATE_TIME)
+        dpm.addUserRestriction(admin, UserManager.DISALLOW_ADD_USER)
+        dpm.setAutoTimeRequired(admin, true)
         setPersistentHome(true)
         grantNotificationPermission()
     }
@@ -93,11 +96,23 @@ class LockController(private val context: Context) {
         dpm.setPackagesSuspended(admin, arrayOf(pkg), suspended)
     }
 
+    /** hide→unhide 脉冲：hide 会对包执行等效 force-stop，能杀掉带前台服务的进程 */
+    fun forceStopViaHide(pkg: String) {
+        if (!isDeviceOwner || pkg == context.packageName) return
+        runCatching {
+            dpm.setApplicationHidden(admin, pkg, true)
+            dpm.setApplicationHidden(admin, pkg, false)
+        }.onFailure { android.util.Log.w(TAG, "强杀失败 $pkg", it) }
+    }
+
     fun releaseDeviceOwner() {
         if (!isDeviceOwner) return
         dpm.clearUserRestriction(admin, UserManager.DISALLOW_SAFE_BOOT)
         dpm.clearUserRestriction(admin, UserManager.DISALLOW_FACTORY_RESET)
         dpm.clearUserRestriction(admin, UserManager.DISALLOW_ADJUST_VOLUME)
+        dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_DATE_TIME)
+        dpm.clearUserRestriction(admin, UserManager.DISALLOW_ADD_USER)
+        dpm.setAutoTimeRequired(admin, false)
         setPersistentHome(false)
         @Suppress("DEPRECATION")
         dpm.clearDeviceOwnerApp(context.packageName)

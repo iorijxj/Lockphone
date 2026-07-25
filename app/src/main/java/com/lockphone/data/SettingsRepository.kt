@@ -3,6 +3,7 @@ package com.lockphone.data
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -60,11 +61,16 @@ data class UsageSnapshot(
     val quota: Map<String, Int>,
 )
 
+const val DEFAULT_KILL_INTERVAL_SEC = 30
+const val MIN_KILL_INTERVAL_SEC = 10
+const val MAX_KILL_INTERVAL_SEC = 300
+
 /** 可用时段配置快照，供前台服务一次读齐 */
 data class CurfewSnapshot(
     val enabled: Boolean,
     val windows: List<TimeWindow>,
     val tempUnlockUntil: Long,
+    val killIntervalSec: Int,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -85,6 +91,7 @@ class SettingsRepository(private val context: Context) {
         val CURFEW_WINDOWS = stringPreferencesKey("curfew_windows")
         val CURFEW_TEMP_UNLOCK_UNTIL = longPreferencesKey("curfew_temp_unlock_until")
         val CURFEW_ACTIVE = booleanPreferencesKey("curfew_active")
+        val CURFEW_KILL_INTERVAL_SEC = intPreferencesKey("curfew_kill_interval_sec")
     }
 
     val whitelist: Flow<Set<String>> =
@@ -262,12 +269,24 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.CURFEW_TEMP_UNLOCK_UNTIL] = untilMillis }
     }
 
+    // 非授权时段内的后台清扫间隔（秒），家长可配
+    val curfewKillIntervalSec: Flow<Int> =
+        context.dataStore.data.map { it[Keys.CURFEW_KILL_INTERVAL_SEC] ?: DEFAULT_KILL_INTERVAL_SEC }
+
+    suspend fun setCurfewKillIntervalSec(seconds: Int) {
+        context.dataStore.edit {
+            it[Keys.CURFEW_KILL_INTERVAL_SEC] =
+                seconds.coerceIn(MIN_KILL_INTERVAL_SEC, MAX_KILL_INTERVAL_SEC)
+        }
+    }
+
     suspend fun curfewSnapshot(): CurfewSnapshot {
         val prefs = context.dataStore.data.first()
         return CurfewSnapshot(
             enabled = prefs[Keys.CURFEW_ENABLED] ?: false,
             windows = decodeWindows(prefs[Keys.CURFEW_WINDOWS]),
             tempUnlockUntil = prefs[Keys.CURFEW_TEMP_UNLOCK_UNTIL] ?: 0L,
+            killIntervalSec = prefs[Keys.CURFEW_KILL_INTERVAL_SEC] ?: DEFAULT_KILL_INTERVAL_SEC,
         )
     }
 }
