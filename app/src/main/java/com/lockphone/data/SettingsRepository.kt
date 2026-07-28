@@ -59,6 +59,9 @@ data class UsageSnapshot(
     val bonus: Map<String, Int>,
     val suspended: Set<String>,
     val quota: Map<String, Int>,
+    val whitelist: Set<String>,
+    /** 家长临时退出锁定期间置 true，持续策略（police）暂停，避免误杀家长在用的应用 */
+    val guardPaused: Boolean,
 )
 
 const val DEFAULT_KILL_INTERVAL_SEC = 30
@@ -95,6 +98,7 @@ class SettingsRepository(private val context: Context) {
         val CURFEW_ACTIVE = booleanPreferencesKey("curfew_active")
         val CURFEW_KILL_INTERVAL_SEC = intPreferencesKey("curfew_kill_interval_sec")
         val CURFEW_SUSPENDED = stringSetPreferencesKey("curfew_suspended")
+        val GUARD_PAUSED = booleanPreferencesKey("guard_paused")
     }
 
     val whitelist: Flow<Set<String>> =
@@ -191,7 +195,13 @@ class SettingsRepository(private val context: Context) {
             bonus = decodeIntMap(prefs[Keys.BONUS_TODAY]),
             suspended = prefs[Keys.QUOTA_SUSPENDED] ?: emptySet(),
             quota = decodeIntMap(prefs[Keys.APP_QUOTA]),
+            whitelist = prefs[Keys.WHITELIST] ?: emptySet(),
+            guardPaused = prefs[Keys.GUARD_PAUSED] ?: false,
         )
+    }
+
+    suspend fun setGuardPaused(paused: Boolean) {
+        context.dataStore.edit { it[Keys.GUARD_PAUSED] = paused }
     }
 
     /** 前台服务 tick 后一次性落盘计时状态 */

@@ -56,6 +56,11 @@ class TimeGuardService : Service() {
     private var lastKillSweep = 0L
     private var serviceStartMs = 0L
     private var bootSweepDone = false
+    // 可杀第三方包缓存（枚举安装包较重，不宜每 tick 两次 PM 全量查询）
+    private var cachedVictims: Set<String> = emptySet()
+    private var victimsCachedAt = 0L
+    // 持续策略逐包杀冷却：杀不死（ROM 拒绝/事件残留）时避免每 tick 打 hide 脉冲
+    private val lastPoliceKill = mutableMapOf<String, Long>()
 
     // 服务是「刚开机」启动的（而非白天被系统杀掉后重建），决定 10 秒清扫是否连前台一起强杀
     private val isFreshBoot: Boolean
@@ -71,9 +76,15 @@ class TimeGuardService : Service() {
         appKiller = AppKiller(applicationContext, lock)
         quotaNotifier = QuotaNotifier(applicationContext)
         serviceStartMs = System.currentTimeMillis()
-        lastQueryTime = serviceStartMs - INITIAL_LOOKBACK_MS
+        // 回放起点不早于本次开机时刻：重启后进程全死，重启前的 RESUMED/FGS 事件是脏状态，
+        // 混入会把早已不在跑的包留在 fgsRunning，给持续策略制造永久误杀目标
+        val bootTimeMs = serviceStartMs - android.os.SystemClock.elapsedRealtime()
+        lastQueryTime = maxOf(serviceStartMs - INITIAL_LOOKBACK_MS, bootTimeMs)
         startForeground(NOTIF_ID, buildNotification())
         scope.launch {
+            // 临时退出不跨重启：重启后家长会话已不存在，残留的暂停标志会把持续策略
+            // 恰好在最需要的开机空窗期关掉（慢机型上服务可能先于 MainActivity 恢复跑起来）
+            if (isFreshBoot) repo.setGuardPaused(false)
             // 开机空窗兜底第一步：守护刚起来先轻杀一轮纯后台进程
             // （抢开的应用此刻可能还在前台杀不掉，10 秒后的强力清杀负责收尾，见 loop）
             withContext(Dispatchers.IO) { appKiller.killBackground(killableVictims()) }
@@ -121,6 +132,7 @@ class TimeGuardService : Service() {
 
         // 用 tick 计算后的配额挂起集（含本轮刚超额的）做 curfew 解挂排除，避免时序上误解挂
         handleCurfew(now, interactive, out.suspended)
+        police(now, interactive, snapshot)
 
         // 重启兜底：首轮重新套用仍处挂起态的应用，并强杀防止重启后进程复活
         if (firstRun) {
@@ -215,7 +227,7 @@ class TimeGuardService : Service() {
         // 拦截时也会每 tick 重试；真正的兜底是下面清扫把前台应用直接杀掉、跌回锁定桌面
         if (interactive && currentFg != packageName) kickToLauncher()
         if (KillPlanner.sweepDue(now, lastKillSweep, snap.killIntervalSec)) {
-            curfewSweep(snap.suspendedByCurfew)
+            curfewSweep(now, snap.suspendedByCurfew)
             lastKillSweep = now
         }
     }
@@ -223,8 +235,8 @@ class TimeGuardService : Service() {
     /** 锁定期清扫：先批量挂起全部第三方（防重开/防复活），再无条件逐包强杀。
      *  v8 按 fgsRunning 探测结果杀，探测漏一个（事件缺失、hide 被拒后还被移出集合）
      *  该包整个锁定期都杀不掉——DS audio 锁定期继续播放的根因。 */
-    private suspend fun curfewSweep(alreadySuspended: Set<String>) {
-        val victims = withContext(Dispatchers.IO) { killableVictims() }
+    private suspend fun curfewSweep(now: Long, alreadySuspended: Set<String>) {
+        val victims = cachedVictims(now)
         // 先记账再动 OS 状态：中途进程被杀也不会出现「已挂起但没记录」漏解挂的包
         if (!alreadySuspended.containsAll(victims)) {
             repo.setCurfewSuspended(alreadySuspended + victims)
@@ -245,6 +257,41 @@ class TimeGuardService : Service() {
         }
         repo.setCurfewSuspended(emptySet())
         android.util.Log.i(TAG, "curfew 结束，解除 ${suspendedByCurfew.size} 个包的挂起")
+    }
+
+    /**
+     * 持续策略（堵「重启抢跑」绕过）：慢机型重启后，趁本 APP 尚未接管的空窗可以抢开
+     * 任意应用再退到后台，一次性开机清扫赌时点赌不赢。空窗结束后这些应用必然落入
+     * 两类，每 tick 持续收口，与开机时点无关：
+     * 1. 前台是非白名单第三方 → 强杀并踢回锁定桌面（任何时段都不许用）；
+     * 2. 后台还挂着前台服务的第三方（典型 = 后台播放器，无法归因计时）→ 强杀。
+     * 家长临时退出锁定期间暂停，避免误杀家长正常使用的应用。
+     */
+    private suspend fun police(now: Long, interactive: Boolean, snapshot: UsageSnapshot) {
+        if (snapshot.guardPaused || !lock.isDeviceOwner) return
+        val victims = cachedVictims(now)
+        val fg = currentFg
+        val offenders = mutableSetOf<String>()
+        if (fg != null && fg in victims && fg !in snapshot.whitelist) {
+            offenders += fg
+            if (interactive) kickToLauncher()
+        }
+        offenders += victims.intersect(fgsRunning) - setOfNotNull(fg)
+        val due = offenders.filter { now - (lastPoliceKill[it] ?: 0L) >= POLICE_KILL_COOLDOWN_MS }
+        if (due.isEmpty()) return
+        due.forEach { lastPoliceKill[it] = now }
+        withContext(Dispatchers.IO) { appKiller.forceStop(due) }
+        android.util.Log.i(TAG, "police 强杀: ${due.joinToString()}")
+    }
+
+    // 缓存 60s 意味着新安装的应用最长 60s 后才进入查杀范围（锁定期装应用本身不可行，可接受），
+    // 也隐性封顶了 curfewKillIntervalSec 调到 10s 时对「新出现的包」的响应粒度
+    private suspend fun cachedVictims(now: Long): Set<String> {
+        if (now - victimsCachedAt >= VICTIMS_CACHE_MS) {
+            cachedVictims = withContext(Dispatchers.IO) { killableVictims() }
+            victimsCachedAt = now
+        }
+        return cachedVictims
     }
 
     /** 开机清扫：先轻杀全部第三方，再强杀探测到仍活跃的顽固包（前台服务，
@@ -310,6 +357,8 @@ class TimeGuardService : Service() {
         private const val NOTIF_ID = 1002
         private const val TICK_SECONDS = 5
         private const val BOOT_SWEEP_DELAY_MS = 10_000L
+        private const val VICTIMS_CACHE_MS = 60_000L
+        private const val POLICE_KILL_COOLDOWN_MS = 30_000L
 
         // 开机后 10 分钟内启动的服务视为「刚开机」（旧手机启动慢，窗口放宽）
         private const val FRESH_BOOT_WINDOW_MS = 10 * 60_000L

@@ -119,9 +119,13 @@ class MainActivity : ComponentActivity() {
                 Screen.SETTINGS -> SettingsScreen(
                     onChangePin = { scope.launch { repo.setPin(it) } },
                     onTemporaryExit = {
-                        lockPaused.value = true
-                        lock.temporaryExit(this@MainActivity)
-                        screen = Screen.LAUNCHER
+                        scope.launch {
+                            // 先落盘暂停标志再退出，防守护把家长接下来打开的应用当抢跑目标杀掉
+                            repo.setGuardPaused(true)
+                            lockPaused.value = true
+                            lock.temporaryExit(this@MainActivity)
+                            screen = Screen.LAUNCHER
+                        }
                     },
                     onRelease = {
                         lockPaused.value = true
@@ -275,6 +279,7 @@ class MainActivity : ComponentActivity() {
         // 临时退出后重新打开本 APP：复位暂停标记并触发 LaunchedEffect 重跑 → 自动恢复锁定（spec 5.3）
         lockPaused.value = false
         resumeTick.value++
+        lifecycleScope.launch { repo.setGuardPaused(false) }
     }
 
 }
