@@ -58,6 +58,7 @@ class MainActivity : ComponentActivity() {
             val appQuota by repo.appQuota.collectAsState(initial = emptyMap())
             val usageUsed by repo.usageUsed.collectAsState(initial = emptyMap())
             val quotaSuspended by repo.quotaSuspended.collectAsState(initial = emptySet())
+            val curfewSuspendedPkgs by repo.curfewSuspended.collectAsState(initial = emptySet())
             val curfewEnabled by repo.curfewEnabled.collectAsState(initial = false)
             val curfewWindows by repo.curfewWindows.collectAsState(initial = emptyList())
             val curfewActive by repo.curfewActive.collectAsState(initial = false)
@@ -124,7 +125,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onRelease = {
                         lockPaused.value = true
-                        quotaSuspended.forEach { lock.setPackageSuspended(it, false) }
+                        // 配额挂起 + 锁定期挂起都要解掉，hide 残留也要清——释放 Device Owner 后就没人能救了
+                        (quotaSuspended + curfewSuspendedPkgs).forEach { lock.setPackageSuspended(it, false) }
+                        curfewSuspendedPkgs.forEach { lock.ensureUnhidden(it) }
                         lock.temporaryExit(this@MainActivity)
                         lock.releaseDeviceOwner()
                         finish()

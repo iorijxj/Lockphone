@@ -71,6 +71,8 @@ data class CurfewSnapshot(
     val windows: List<TimeWindow>,
     val tempUnlockUntil: Long,
     val killIntervalSec: Int,
+    /** 锁定期被挂起的第三方包（跨重启保留，时段结束按此解挂） */
+    val suspendedByCurfew: Set<String>,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -92,6 +94,7 @@ class SettingsRepository(private val context: Context) {
         val CURFEW_TEMP_UNLOCK_UNTIL = longPreferencesKey("curfew_temp_unlock_until")
         val CURFEW_ACTIVE = booleanPreferencesKey("curfew_active")
         val CURFEW_KILL_INTERVAL_SEC = intPreferencesKey("curfew_kill_interval_sec")
+        val CURFEW_SUSPENDED = stringSetPreferencesKey("curfew_suspended")
     }
 
     val whitelist: Flow<Set<String>> =
@@ -287,6 +290,15 @@ class SettingsRepository(private val context: Context) {
             windows = decodeWindows(prefs[Keys.CURFEW_WINDOWS]),
             tempUnlockUntil = prefs[Keys.CURFEW_TEMP_UNLOCK_UNTIL] ?: 0L,
             killIntervalSec = prefs[Keys.CURFEW_KILL_INTERVAL_SEC] ?: DEFAULT_KILL_INTERVAL_SEC,
+            suspendedByCurfew = prefs[Keys.CURFEW_SUSPENDED] ?: emptySet(),
         )
+    }
+
+    // 锁定期被挂起的包（供解除 Device Owner 前兜底解挂）
+    val curfewSuspended: Flow<Set<String>> =
+        context.dataStore.data.map { it[Keys.CURFEW_SUSPENDED] ?: emptySet() }
+
+    suspend fun setCurfewSuspended(pkgs: Set<String>) {
+        context.dataStore.edit { it[Keys.CURFEW_SUSPENDED] = pkgs }
     }
 }

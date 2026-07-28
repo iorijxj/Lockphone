@@ -84,56 +84,70 @@ class TimeGuardService : Service() {
     private suspend fun loop() {
         var firstRun = true
         while (scope.isActive) {
-            refreshForeground()
-            val snapshot = repo.usageSnapshot()
-            val interactive = power.isInteractive
-            val fg = if (!interactive) null else currentFg?.takeIf { it != packageName }
-            val now = System.currentTimeMillis()
-
-            handleCurfew(now, fg)
-
-            val out = TimeAccountant.tick(
-                TickInput(
-                    nowMillis = now,
-                    zoneId = ZoneId.systemDefault(),
-                    storedDate = snapshot.date,
-                    usedSeconds = snapshot.used,
-                    bonusSeconds = snapshot.bonus,
-                    suspended = snapshot.suspended,
-                    quotaMinutes = snapshot.quota,
-                    activePkgs = activePkgs(interactive),
-                    tickSeconds = TICK_SECONDS,
-                ),
-            )
-
-            // 重启兜底：首轮重新套用仍处挂起态的应用，并强杀防止重启后进程复活
-            if (firstRun) {
-                out.suspended.forEach { lock.setPackageSuspended(it, true) }
-                appKiller.forceStop(out.suspended)
-                firstRun = false
+            // 单次 tick 异常不允许拖死整个守护循环（此前一次抛异常就全线停摆，
+            // 锁定/计时/清扫同时失效且服务通知还挂着，外表看不出已瘫痪）
+            try {
+                firstRun = tickOnce(firstRun)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                android.util.Log.e(TAG, "tick 异常，守护继续", t)
             }
-
-            out.toUnsuspend.forEach { lock.setPackageSuspended(it, false) }
-            out.toSuspend.forEach { enforce(it) }
-            out.warns.forEach { (pkg, remainingMin) -> warn(pkg, remainingMin) }
-            if (out.changed) {
-                repo.applyUsage(out.date, out.usedSeconds, out.bonusSeconds, out.suspended)
-            }
-
-            notifyIfNewlyActivated(fg, snapshot, out)
-            lastNotifiedPkg = fg
-
-            // 开机空窗兜底第二步：启动约 10 秒后（锁定桌面已接管、抢开的应用已退到后台）
-            // 强力清杀一轮，把开机空窗期预加载的应用（含带播放服务的）全部杀死
-            // 刚开机（含白名单在内全杀，连前台一起，堵开机抢开的一切应用）；
-            // 服务白天被系统重建时才豁免前台——孩子可能正当使用白名单应用，避免误杀
-            if (!bootSweepDone && now - serviceStartMs >= BOOT_SWEEP_DELAY_MS) {
-                killAllBackground(strongKillFg = isFreshBoot)
-                bootSweepDone = true
-            }
-
             delay(TICK_SECONDS * 1000L)
         }
+    }
+
+    /** 返回下一轮的 firstRun 值 */
+    private suspend fun tickOnce(firstRun: Boolean): Boolean {
+        refreshForeground()
+        val snapshot = repo.usageSnapshot()
+        val interactive = power.isInteractive
+        val fg = if (!interactive) null else currentFg?.takeIf { it != packageName }
+        val now = System.currentTimeMillis()
+
+        val out = TimeAccountant.tick(
+            TickInput(
+                nowMillis = now,
+                zoneId = ZoneId.systemDefault(),
+                storedDate = snapshot.date,
+                usedSeconds = snapshot.used,
+                bonusSeconds = snapshot.bonus,
+                suspended = snapshot.suspended,
+                quotaMinutes = snapshot.quota,
+                activePkgs = activePkgs(interactive),
+                tickSeconds = TICK_SECONDS,
+            ),
+        )
+
+        // 用 tick 计算后的配额挂起集（含本轮刚超额的）做 curfew 解挂排除，避免时序上误解挂
+        handleCurfew(now, interactive, out.suspended)
+
+        // 重启兜底：首轮重新套用仍处挂起态的应用，并强杀防止重启后进程复活
+        if (firstRun) {
+            out.suspended.forEach { lock.setPackageSuspended(it, true) }
+            appKiller.forceStop(out.suspended)
+        }
+
+        out.toUnsuspend.forEach { lock.setPackageSuspended(it, false) }
+        out.toSuspend.forEach { enforce(it) }
+        out.warns.forEach { (pkg, remainingMin) -> warn(pkg, remainingMin) }
+        if (out.changed) {
+            repo.applyUsage(out.date, out.usedSeconds, out.bonusSeconds, out.suspended)
+        }
+
+        notifyIfNewlyActivated(fg, snapshot, out)
+        lastNotifiedPkg = fg
+
+        // 开机空窗兜底第二步：启动约 10 秒后（锁定桌面已接管、抢开的应用已退到后台）
+        // 强力清杀一轮，把开机空窗期预加载的应用（含带播放服务的）全部杀死
+        // 刚开机（含白名单在内全杀，连前台一起，堵开机抢开的一切应用）；
+        // 服务白天被系统重建时才豁免前台——孩子可能正当使用白名单应用，避免误杀
+        if (!bootSweepDone && now - serviceStartMs >= BOOT_SWEEP_DELAY_MS) {
+            killAllBackground(strongKillFg = isFreshBoot)
+            bootSweepDone = true
+        }
+
+        return false
     }
 
     private fun refreshForeground() {
@@ -179,37 +193,69 @@ class TimeGuardService : Service() {
 
     /**
      * 非授权时段：写回状态供 UI 观察，把仍在前台的应用踢回锁定页；
-     * 进入时段的瞬间立即全量清后台，之后按家长配置的间隔定时扫描补杀。
+     * 按间隔全量「挂起 + 无条件强杀」清扫。挂起阻止被杀应用重开与自启复活——
+     * 媒体类应用（如 DS audio）被杀后常由粘性服务自动重启续播，只杀不挂堵不住。
+     * 时段结束（含临时解锁）自动解挂，配额挂起的除外。
      */
-    private suspend fun handleCurfew(now: Long, fg: String?) {
+    private suspend fun handleCurfew(now: Long, interactive: Boolean, quotaSuspended: Set<String>) {
         val snap = repo.curfewSnapshot()
         val out = CurfewPolicy.evaluate(
             CurfewInput(now, ZoneId.systemDefault(), snap.enabled, snap.windows, snap.tempUnlockUntil),
         )
         if (out.curfewActive != lastCurfewActive) {
+            android.util.Log.i(TAG, "curfew 状态切换 → ${out.curfewActive}")
             repo.setCurfewActive(out.curfewActive)
             lastCurfewActive = out.curfewActive
         }
-        if (!out.curfewActive) return
-        if (fg != null) kickToLauncher()
+        if (!out.curfewActive) {
+            if (snap.suspendedByCurfew.isNotEmpty()) liftCurfewSuspension(snap.suspendedByCurfew, quotaSuspended)
+            return
+        }
+        // 踢回条件放宽到「前台不是本 APP」：不依赖 fg 探测结果，startActivity 被 ROM
+        // 拦截时也会每 tick 重试；真正的兜底是下面清扫把前台应用直接杀掉、跌回锁定桌面
+        if (interactive && currentFg != packageName) kickToLauncher()
         if (KillPlanner.sweepDue(now, lastKillSweep, snap.killIntervalSec)) {
-            killAllBackground()
+            curfewSweep(snap.suspendedByCurfew)
             lastKillSweep = now
         }
     }
 
-    /** 全量清后台：先轻杀全部第三方，再强杀探测到仍活跃的顽固包（前台服务，
+    /** 锁定期清扫：先批量挂起全部第三方（防重开/防复活），再无条件逐包强杀。
+     *  v8 按 fgsRunning 探测结果杀，探测漏一个（事件缺失、hide 被拒后还被移出集合）
+     *  该包整个锁定期都杀不掉——DS audio 锁定期继续播放的根因。 */
+    private suspend fun curfewSweep(alreadySuspended: Set<String>) {
+        val victims = withContext(Dispatchers.IO) { killableVictims() }
+        // 先记账再动 OS 状态：中途进程被杀也不会出现「已挂起但没记录」漏解挂的包
+        if (!alreadySuspended.containsAll(victims)) {
+            repo.setCurfewSuspended(alreadySuspended + victims)
+        }
+        withContext(Dispatchers.IO) {
+            lock.setPackagesSuspended(victims, true)
+            appKiller.killBackground(victims)
+            appKiller.forceStop(victims)
+        }
+        android.util.Log.i(TAG, "curfew 清扫完成，共 ${victims.size} 个包")
+    }
+
+    /** 时段结束/临时解锁：解除锁定期挂起（配额超额挂起的保持），并兜底清 hide 残留 */
+    private suspend fun liftCurfewSuspension(suspendedByCurfew: Set<String>, quotaSuspended: Set<String>) {
+        withContext(Dispatchers.IO) {
+            lock.setPackagesSuspended(suspendedByCurfew - quotaSuspended, false)
+            suspendedByCurfew.forEach { lock.ensureUnhidden(it) }
+        }
+        repo.setCurfewSuspended(emptySet())
+        android.util.Log.i(TAG, "curfew 结束，解除 ${suspendedByCurfew.size} 个包的挂起")
+    }
+
+    /** 开机清扫：先轻杀全部第三方，再强杀探测到仍活跃的顽固包（前台服务，
      *  strongKillFg=true 时含前台应用）。包枚举与逐包 Binder 调用较重，切到 IO 线程避免卡桌面。 */
-    private suspend fun killAllBackground(strongKillFg: Boolean = true) {
+    private suspend fun killAllBackground(strongKillFg: Boolean) {
         val fgExtra = if (strongKillFg) setOfNotNull(currentFg) else emptySet()
-        val stubborn = withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
             val victims = killableVictims()
             appKiller.killBackground(victims)
-            val targets = victims.intersect(fgsRunning + fgExtra)
-            appKiller.forceStop(targets)
-            targets
+            appKiller.forceStop(victims.intersect(fgsRunning + fgExtra))
         }
-        fgsRunning.removeAll(stubborn)
     }
 
     private fun killableVictims(): Set<String> =
@@ -259,6 +305,7 @@ class TimeGuardService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        private const val TAG = "TimeGuard"
         private const val CHANNEL_ID = "time_guard"
         private const val NOTIF_ID = 1002
         private const val TICK_SECONDS = 5

@@ -100,9 +100,32 @@ class LockController(private val context: Context) {
     fun forceStopViaHide(pkg: String) {
         if (!isDeviceOwner || pkg == context.packageName) return
         runCatching {
-            dpm.setApplicationHidden(admin, pkg, true)
+            // hide 返回 false = ROM 拒绝，此时该包实际没被杀，记日志供远程诊断
+            if (!dpm.setApplicationHidden(admin, pkg, true)) {
+                android.util.Log.w(TAG, "hide 被拒，无法强杀 $pkg")
+            }
             dpm.setApplicationHidden(admin, pkg, false)
         }.onFailure { android.util.Log.w(TAG, "强杀失败 $pkg", it) }
+    }
+
+    /** 批量挂起/解挂；dpm 返回被拒包列表，记日志供远程诊断 */
+    fun setPackagesSuspended(pkgs: Collection<String>, suspended: Boolean) {
+        if (!isDeviceOwner) return
+        val targets = pkgs.filter { it != context.packageName }.toTypedArray()
+        if (targets.isEmpty()) return
+        runCatching { dpm.setPackagesSuspended(admin, targets, suspended) }
+            .onSuccess { failed ->
+                if (failed.isNotEmpty()) {
+                    android.util.Log.w(TAG, "挂起($suspended)被拒: ${failed.joinToString()}")
+                }
+            }
+            .onFailure { android.util.Log.w(TAG, "批量挂起($suspended)失败", it) }
+    }
+
+    /** 兜底解除 hide 残留：hide→unhide 脉冲中途进程被杀会把应用留在隐藏态 */
+    fun ensureUnhidden(pkg: String) {
+        if (!isDeviceOwner || pkg == context.packageName) return
+        runCatching { dpm.setApplicationHidden(admin, pkg, false) }
     }
 
     fun releaseDeviceOwner() {
