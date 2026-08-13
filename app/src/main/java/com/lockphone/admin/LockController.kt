@@ -157,16 +157,23 @@ class LockController(private val context: Context) {
         dpm.setPackagesSuspended(admin, arrayOf(pkg), suspended)
     }
 
-    /** hide→unhide 脉冲：hide 会对包执行等效 force-stop，能杀掉带前台服务的进程 */
-    fun forceStopViaHide(pkg: String) {
-        if (!isDeviceOwner || pkg == context.packageName) return
-        runCatching {
+    /**
+     * hide→unhide 脉冲：hide 会对包执行等效 force-stop，能杀掉带前台服务的进程。
+     * 返回是否真的杀掉了——失败时调用方必须继续把该包当成活着的，否则活着的应用会被
+     * 从可见集合抹掉且不再发新的 RESUMED，计时/踢回/police 全部失明，等于完全逃逸。
+     */
+    fun forceStopViaHide(pkg: String): Boolean {
+        if (!isDeviceOwner || pkg == context.packageName) return false
+        return runCatching {
             // hide 返回 false = ROM 拒绝，此时该包实际没被杀，记日志供远程诊断
-            if (!dpm.setApplicationHidden(admin, pkg, true)) {
-                android.util.Log.w(TAG, "hide 被拒，无法强杀 $pkg")
-            }
+            val hidden = dpm.setApplicationHidden(admin, pkg, true)
+            if (!hidden) android.util.Log.w(TAG, "hide 被拒，无法强杀 $pkg")
             dpm.setApplicationHidden(admin, pkg, false)
-        }.onFailure { android.util.Log.w(TAG, "强杀失败 $pkg", it) }
+            hidden
+        }.getOrElse {
+            android.util.Log.w(TAG, "强杀失败 $pkg", it)
+            false
+        }
     }
 
     /** 批量挂起/解挂；dpm 返回被拒包列表，记日志供远程诊断 */

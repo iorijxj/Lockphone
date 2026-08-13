@@ -10,7 +10,7 @@ package com.lockphone.time
  * 被强杀的应用不会再发 PAUSED/STOPPED，必须由杀进程方调用 [onKilled] 主动清理，
  * 否则死包永久驻留 → 每 tick 误判为可见 → 无限踢回 + 凭空扣配额。
  */
-class ForegroundTracker {
+class ForegroundTracker(private val selfPackage: String) {
     private val resumed = mutableSetOf<String>()
     private var lastResumedPkg: String? = null
     // 最近前台过的包（新的在后），息屏后台播放的候选来源
@@ -22,9 +22,15 @@ class ForegroundTracker {
             RESUMED -> {
                 resumed += key
                 lastResumedPkg = pkg
-                recentPkgs.remove(pkg)
-                recentPkgs += pkg
-                while (recentPkgs.size > MAX_RECENT) recentPkgs.remove(recentPkgs.first())
+                // 本 APP 不进「最近前台」：MainActivity 是持久 HOME 又被踢回频繁拉起，
+                // 会白占 MAX_RECENT 的槽位、把真正在后台放歌的应用挤出候选。但它的 RESUMED
+                // 必须留在 resumed 里——那是「当前没有第三方应用可见」的唯一信号，
+                // 滤掉会让上一个应用靠回退值永久可见
+                if (pkg != selfPackage) {
+                    recentPkgs.remove(pkg)
+                    recentPkgs += pkg
+                    while (recentPkgs.size > MAX_RECENT) recentPkgs.remove(recentPkgs.first())
+                }
                 // 事件缺失（ROM 丢事件/被杀不发结束事件）会让集合只增不减，
                 // 超过分屏加小窗能容纳的数量即视为脏数据，退回单值语义
                 if (resumed.size > MAX_VISIBLE) {
@@ -34,6 +40,16 @@ class ForegroundTracker {
             }
             PAUSED, STOPPED, DESTROYED -> resumed -= key
         }
+    }
+
+    /**
+     * 息屏通知：只清回退值。息屏时栈顶应用会真的收到 PAUSED/STOPPED，可见集合随之变空并回退到
+     * 最后一次 RESUMED 的包——之后来条通知点亮锁屏（`isInteractive` 为真、应用却不会 RESUMED），
+     * 那个包就会在锁屏后面被继续扣配额、被踢回、被 police 强杀。
+     * `recentPkgs` 保留：息屏后台播放的归因还要靠它。
+     */
+    fun onScreenOff() {
+        lastResumedPkg = null
     }
 
     /** 强杀通知：清掉这些包的全部 Activity 记录与回退值 */

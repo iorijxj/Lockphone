@@ -3,8 +3,10 @@ package com.lockphone.time
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
+private const val SELF = "com.lockphone"
+
 class ForegroundTrackerTest {
-    private val tracker = ForegroundTracker()
+    private val tracker = ForegroundTracker(SELF)
 
     private fun resume(pkg: String, cls: String = "Main") =
         tracker.onEvent(ForegroundTracker.RESUMED, pkg, cls)
@@ -85,6 +87,80 @@ class ForegroundTrackerTest {
     fun `事件缺失导致集合膨胀时退回单值`() {
         repeat(ForegroundTracker.MAX_VISIBLE + 1) { resume("com.p$it") }
         assertEquals(setOf("com.p${ForegroundTracker.MAX_VISIBLE}"), tracker.visiblePackages)
+    }
+
+    @Test
+    fun `离开前台的包仍是后台播放候选`() {
+        resume("com.music")
+        pause("com.music"); stop("com.music")
+        // 息屏听歌：应用已不可见但仍在放，必须继续扣配额
+        assertEquals(setOf("com.music"), tracker.backgroundCandidates)
+    }
+
+    @Test
+    fun `强杀后不再是后台播放候选`() {
+        resume("com.music")
+        pause("com.music"); stop("com.music")
+        tracker.onKilled(listOf("com.music"))
+        assertEquals(emptySet<String>(), tracker.backgroundCandidates)
+    }
+
+    @Test
+    fun `最近列表溢出后淘汰最旧的包`() {
+        repeat(ForegroundTracker.MAX_RECENT + 1) { resume("com.p$it"); pause("com.p$it") }
+        // 溢出淘汰的是最旧的那个，其余候选保留
+        assertEquals(
+            setOf("com.p1", "com.p2", "com.p3"),
+            tracker.backgroundCandidates,
+        )
+    }
+
+    @Test
+    fun `可见集合膨胀清空不影响最近列表`() {
+        repeat(ForegroundTracker.MAX_VISIBLE + 1) { resume("com.p$it") }
+        // resumed 溢出退回单值，但息屏归因依赖的最近列表是独立状态，仍保留最近 3 个
+        assertEquals(
+            setOf("com.p2", "com.p3", "com.p4"),
+            tracker.backgroundCandidates,
+        )
+    }
+
+    @Test
+    fun `本 APP 回到前台使可见集合只剩自己`() {
+        resume("com.a")
+        // 按 HOME 的真实事件序列；本 APP 的 RESUMED 是「没有第三方应用可见」的唯一信号，
+        // 滤掉它会让 com.a 靠回退值永久可见 → 亮屏放着不动也一路扣配额
+        pause("com.a"); resume(SELF); stop("com.a")
+        assertEquals(setOf(SELF), tracker.visiblePackages)
+    }
+
+    @Test
+    fun `本 APP 不占用最近列表槽位`() {
+        repeat(ForegroundTracker.MAX_RECENT) { resume("com.p$it"); pause("com.p$it") }
+        // MainActivity 是持久 HOME 又被踢回频繁拉起，若占一格就会把真正在放歌的应用挤出候选
+        resume(SELF)
+        assertEquals(
+            setOf("com.p0", "com.p1", "com.p2", SELF),
+            tracker.backgroundCandidates,
+        )
+    }
+
+    @Test
+    fun `息屏后回退值不再让上一个应用可见`() {
+        resume("com.a")
+        // 息屏时栈顶应用真的会收到 PAUSED/STOPPED
+        pause("com.a"); stop("com.a")
+        tracker.onScreenOff()
+        // 通知点亮锁屏时 isInteractive 为真，但应用不会 RESUMED，不能继续算它可见
+        assertEquals(emptySet<String>(), tracker.visiblePackages)
+    }
+
+    @Test
+    fun `息屏不影响后台播放归因`() {
+        resume("com.music")
+        pause("com.music"); stop("com.music")
+        tracker.onScreenOff()
+        assertEquals(setOf("com.music"), tracker.backgroundCandidates)
     }
 
     @Test

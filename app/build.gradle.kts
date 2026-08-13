@@ -10,7 +10,9 @@ android {
 
     defaultConfig {
         applicationId = "com.lockphone"
-        minSdk = 28
+        // 29 起才有前台服务事件（FOREGROUND_SERVICE_START/STOP），息屏后台播放才能精确归因到
+        // 具体应用；API 28 无论用并集（多扣）还是单包（漏扣）都是错的。真机是 API 29，不迁就更低版本
+        minSdk = 29
         targetSdk = 34
         versionCode = 1
         versionName = "0.1"

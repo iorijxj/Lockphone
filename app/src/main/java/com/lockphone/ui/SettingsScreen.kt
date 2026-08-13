@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedTextField
@@ -63,10 +65,17 @@ fun SettingsScreen(
     var showReleaseConfirm by remember { mutableStateOf(false) }
     var showFailuresDialog by remember { mutableStateOf(false) }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+    // 必须可滚动：内容早已超过一屏，不滚动时末尾的「白名单与限时管理」入口被裁掉且无法触达
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("家长设置", fontSize = 20.sp, modifier = Modifier.padding(end = 16.dp))
             TextButton(onClick = onBack) { Text("返回桌面") }
+        }
+        // 入口放在最上面：最常用的一页，别再被后加的区块挤到屏幕外
+        Button(onClick = onOpenWhitelist, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+            Text("白名单与限时管理 ＞")
         }
         if (!usageAccessGranted) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
@@ -117,9 +126,6 @@ fun SettingsScreen(
             onSendTest = onSendTestMail,
             testResult = mailTestResult,
         )
-        Button(onClick = onOpenWhitelist, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-            Text("白名单与限时管理 ＞")
-        }
     }
 
     if (showPinChange) {

@@ -1,5 +1,7 @@
 package com.lockphone.time
 
+import android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_GONE
+import android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -11,7 +13,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioManager
-import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.widget.Toast
@@ -56,7 +57,7 @@ class TimeGuardService : Service() {
 
     // 前台包名跨 tick 记忆：仅在收到新的 RESUMED 事件时更新，空窗期保持不变，
     // 从而正确统计「停在应用里不动」的时长，堵住旧方案的绕过口子
-    private val tracker = ForegroundTracker()
+    private lateinit var tracker: ForegroundTracker
     // 有前台服务在跑的包（API 29+ 由 UsageEvents 维护），用于识别息屏后台播放
     private val fgsRunning = mutableSetOf<String>()
     private var lastQueryTime = 0L
@@ -79,9 +80,9 @@ class TimeGuardService : Service() {
     // 亮屏即时唤醒信号：息屏慢 tick 期间点亮屏幕立刻恢复快 tick
     @Volatile private var wakeSignal: CompletableDeferred<Unit>? = null
 
-    private val screenOnReceiver = object : BroadcastReceiver() {
+    private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            wakeSignal?.complete(Unit)
+            if (intent.action == Intent.ACTION_SCREEN_OFF) tracker.onScreenOff() else wakeSignal?.complete(Unit)
         }
     }
 
@@ -103,6 +104,7 @@ class TimeGuardService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        tracker = ForegroundTracker(packageName)
         usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
         power = getSystemService(Context.POWER_SERVICE) as PowerManager
         audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -120,7 +122,10 @@ class TimeGuardService : Service() {
         lastQueryTime = maxOf(serviceStartMs - INITIAL_LOOKBACK_MS, bootTimeMs)
         startForeground(NOTIF_ID, buildNotification())
         com.lockphone.boot.GuardAlarm.schedule(this)
-        registerReceiver(screenOnReceiver, IntentFilter(Intent.ACTION_SCREEN_ON))
+        registerReceiver(
+            screenReceiver,
+            IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) },
+        )
         audio.registerAudioPlaybackCallback(playbackCallback, null)
         scope.launch {
             // 临时退出不跨重启：重启后家长会话已不存在，残留的暂停标志会把持续策略
@@ -176,6 +181,10 @@ class TimeGuardService : Service() {
     /** 返回下一轮的 firstRun 值 */
     private suspend fun tickOnce(firstRun: Boolean): Boolean {
         refreshForeground()
+        reconcileVisible()
+        // 踢回冷却只对「仍赖在可见集合里的包」有效：踢回后入侵包收到 PAUSED 即离开集合，
+        // 若冷却继续生效，孩子秒重开就能稳定白拿一轮 15 秒。顺带收敛这张 map
+        lastKickAt.keys.retainAll(visiblePkgs)
         val interactive = power.isInteractive
         val fg = if (!interactive) null else visiblePkgs.firstOrNull()
         val now = System.currentTimeMillis()
@@ -202,26 +211,7 @@ class TimeGuardService : Service() {
         police(now, interactive, snapshot)
         guardUsageAccess(now, snapshot, out.suspended)
         enforceSchedule(now, interactive, snapshot, out.suspended)
-        // 封锁一切非白名单的可打开应用（系统设置、vivo 浏览器/应用商店/快应用/游戏中心等）。
-        // 判据用「有桌面图标」而非包名清单：既覆盖全部系统应用，又天然排除来电界面、
-        // 权限弹窗这类无图标的系统组件，不会误踢
-        if (interactive && !snapshot.guardPaused) {
-            val intruders = visiblePkgs.filter {
-                it !in snapshot.whitelist && it !in ALWAYS_ALLOWED && it in cachedLaunchable(now)
-            }
-            // 逐包冷却：系统应用踢回后不会消失（只是回到后台），无冷却会每 tick 打一次
-            // startActivity；冷却也给「白名单应用跳到选择器再返回」留出缓冲
-            val due = intruders.filter { now - (lastKickAt[it] ?: 0L) >= KICK_COOLDOWN_MS }
-            if (due.isNotEmpty()) {
-                due.forEach { lastKickAt[it] = now }
-                kickToLauncher()
-                audit.record(
-                    com.lockphone.audit.AuditType.SETTINGS_BLOCKED,
-                    due.joinToString { appLabel(this, it) },
-                    now,
-                )
-            }
-        }
+        if (interactive && !snapshot.guardPaused) kickIntruders(now, snapshot)
         // 锁定掉线自愈：lock task 掉线后「看起来锁着实际没锁」——通知栏、任意应用启动全放开，
         // 且没有任何迹象。每 tick 检查这个全局不变量，成本极低
         if (!snapshot.guardPaused && lock.isDeviceOwner && lock.isLockTaskInactive) {
@@ -263,6 +253,28 @@ class TimeGuardService : Service() {
         }
 
         return false
+    }
+
+    /**
+     * 封锁一切非白名单的可打开应用（系统设置、vivo 浏览器/应用商店/快应用/游戏中心、系统桌面等）。
+     * 判据用「有桌面图标或是桌面」而非包名清单：既覆盖全部系统应用，又天然排除来电界面、
+     * 权限弹窗这类无图标的系统组件，不会误踢。
+     */
+    private suspend fun kickIntruders(now: Long, snapshot: UsageSnapshot) {
+        val intruders = visiblePkgs.filter {
+            it !in snapshot.whitelist && it !in ALWAYS_ALLOWED && it in cachedLaunchable(now)
+        }
+        // 逐包冷却：系统应用踢回后不会消失（只是回到后台），无冷却会每 tick 打一次
+        // startActivity；冷却也给「白名单应用跳到选择器再返回」留出缓冲
+        val due = intruders.filter { now - (lastKickAt[it] ?: 0L) >= KICK_COOLDOWN_MS }
+        if (due.isEmpty()) return
+        due.forEach { lastKickAt[it] = now }
+        kickToLauncher()
+        audit.record(
+            com.lockphone.audit.AuditType.SETTINGS_BLOCKED,
+            due.joinToString { appLabel(this, it) },
+            now,
+        )
     }
 
     /**
@@ -317,23 +329,67 @@ class TimeGuardService : Service() {
     /**
      * 强杀统一入口：被 force-stop 的应用不再发 PAUSED/STOPPED，必须同步告知 tracker，
      * 否则死包永久留在可见集合里，每 tick 误判为「孩子还在用」→ 无限踢回 + 凭空扣配额。
+     *
+     * 只把 hide 策略写入成功的包立刻交给 tracker：vivo 会拒绝 hide，杀不掉却照样 onKilled 的话，
+     * 应用还活在前台就已从可见集合消失，且它不会再发 RESUMED → 计时/踢回/police 全部不再命中。
+     * 被拒的包留在集合里，由下一 tick 的 [reconcileTrackedState] 用真实进程状态收尾。
      */
     private fun forceStopTracked(pkgs: Collection<String>) {
         if (pkgs.isEmpty()) return
-        appKiller.forceStop(pkgs)
-        tracker.onKilled(pkgs)
+        val killed = appKiller.forceStop(pkgs)
+        tracker.onKilled(killed)
+        // 死进程的前台服务不会发 STOP 事件，不同步清理会让它在别的应用放音频时被当成后台播放
+        fgsRunning -= killed
     }
 
     /**
-     * 本 tick 活跃应用集合。亮屏取全部可见应用（分屏/小窗下同时计时）；息屏时，
-     * 最近前台过且仍在放音频、有前台服务在跑的包（API 28 无 FGS 事件，退化为只查音频）
-     * 视为后台播放继续计时——堵住「锁屏听歌不耗额度」的绕过口子。
+     * 用真实进程状态校正可见集合：被强杀/崩溃/被系统回收的应用不发 PAUSED/STOPPED，服务重建时
+     * 还会回放最多 24 小时事件，只靠事件会让早已不在前台的包永久驻留——孩子没开也每 tick
+     * 扣 5 秒、每轮空踢。（`fgsRunning` 的同类问题在 [dropDeadTargets] 里收口。）
+     *
+     * 门槛是「现在真的可见」而不是「进程还在」：`getPackageImportance` 取的是整个包里最活跃的
+     * 进程，很多应用带常驻推送子进程（实测多邻国的 `:pushservice`），主进程被回收后推送进程
+     * 还活着，按「进程还在」判就会被永久计时。真机实测前台应用是 TOP(100)、分屏次焦最差
+     * VISIBLE(200)，所以 200 这条线不会误剔正在用的应用；严格大于不能写成 >=。
+     */
+    private suspend fun reconcileVisible() {
+        val visible = visiblePkgs
+        if (visible.isEmpty()) return
+        val stale = withContext(Dispatchers.IO) {
+            visible.filter { appKiller.importance(it) > IMPORTANCE_VISIBLE }
+        }
+        if (stale.isEmpty()) return
+        tracker.onKilled(stale)
+        android.util.Log.i(TAG, "剔除失效可见包: ${stale.joinToString()}")
+    }
+
+    /**
+     * 剔掉进程已消失的强杀目标。`fgsRunning` 只增不减：死进程的前台服务不发
+     * FOREGROUND_SERVICE_STOP，24 小时事件回放还会把早就死掉的包塞回来。不筛就会每 30 秒
+     * 对死包空打一发 hide 脉冲——hide/unhide 会广播 PACKAGE_REMOVED/ADDED，桌面图标闪一下、
+     * 白耗电，而且 `lastPoliceKill` 永不过期，这个循环到进程重启才停。
+     *
+     * 在真要动手的地方筛而不是每 tick 全量扫 `fgsRunning`：binder 调用次数只等于本轮要杀的包数。
+     */
+    private suspend fun dropDeadTargets(pkgs: Collection<String>): List<String> {
+        if (pkgs.isEmpty()) return emptyList()
+        val (dead, alive) = withContext(Dispatchers.IO) {
+            pkgs.partition { appKiller.importance(it) == IMPORTANCE_GONE }
+        }
+        if (dead.isNotEmpty()) fgsRunning -= dead.toSet()
+        return alive
+    }
+
+    /**
+     * 本 tick 活跃应用集合。亮屏取全部可见应用（分屏/小窗下同时计时）；息屏且仍在放音频时
+     * 视为后台播放继续计时，堵住「锁屏听歌不耗额度」的绕过口子。
+     * 息屏归因用「最近前台候选 ∩ 有前台服务在跑」精确锁定放歌的那个包——只用并集会把可见集合 +
+     * 最近 3 个包一起计时，息屏放一首歌同时扣掉 4 个应用的配额（minSdk 29 保证有 FGS 事件可交）。
      */
     private fun activePkgs(interactive: Boolean): Set<String> {
         if (interactive) return visiblePkgs
         if (!audio.isMusicActive) return emptySet()
-        val candidates = tracker.backgroundCandidates - packageName
-        return if (Build.VERSION.SDK_INT >= 29) candidates.intersect(fgsRunning) else candidates
+        return (tracker.backgroundCandidates - packageName).intersect(fgsRunning)
     }
 
     private suspend fun enforce(pkg: String) {
@@ -491,9 +547,10 @@ class TimeGuardService : Service() {
         // 持续收口：时段外应用仍在跑（挂起杀不掉存量前台服务）→ 节流强杀
         val offenders = blocked.intersect(fgsRunning + visiblePkgs)
         val due = offenders.filter { now - (lastPoliceKill[it] ?: 0L) >= POLICE_KILL_COOLDOWN_MS }
-        if (due.isNotEmpty()) {
-            due.forEach { lastPoliceKill[it] = now }
-            withContext(Dispatchers.IO) { forceStopTracked(due) }
+        val targets = dropDeadTargets(due)
+        if (targets.isNotEmpty()) {
+            targets.forEach { lastPoliceKill[it] = now }
+            withContext(Dispatchers.IO) { forceStopTracked(targets) }
         }
         val blockedVisible = blocked.intersect(visiblePkgs)
         if (interactive && blockedVisible.isNotEmpty()) {
@@ -525,13 +582,14 @@ class TimeGuardService : Service() {
         }
         offenders += victims.intersect(fgsRunning) - visible
         val due = offenders.filter { now - (lastPoliceKill[it] ?: 0L) >= POLICE_KILL_COOLDOWN_MS }
-        if (due.isEmpty()) return
-        due.forEach { lastPoliceKill[it] = now }
-        withContext(Dispatchers.IO) { forceStopTracked(due) }
-        android.util.Log.i(TAG, "police 强杀: ${due.joinToString()}")
+        val targets = dropDeadTargets(due)
+        if (targets.isEmpty()) return
+        targets.forEach { lastPoliceKill[it] = now }
+        withContext(Dispatchers.IO) { forceStopTracked(targets) }
+        android.util.Log.i(TAG, "police 强杀: ${targets.joinToString()}")
         audit.record(
             com.lockphone.audit.AuditType.POLICE_KILL,
-            due.joinToString { appLabel(this, it) },
+            targets.joinToString { appLabel(this, it) },
             now,
         )
     }
@@ -609,7 +667,7 @@ class TimeGuardService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
     override fun onDestroy() {
-        runCatching { unregisterReceiver(screenOnReceiver) }
+        runCatching { unregisterReceiver(screenReceiver) }
         runCatching { audio.unregisterAudioPlaybackCallback(playbackCallback) }
         floatingHome.setVisible(false)
         scope.cancel()
