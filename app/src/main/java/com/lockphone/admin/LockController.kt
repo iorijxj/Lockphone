@@ -13,6 +13,10 @@ import com.lockphone.MainActivity
 
 private const val TAG = "LockController"
 
+// 家长认可的第三方输入法（系统预装输入法无法禁用，恒被系统允许，不必列出）。
+// 千问输入法的麦克风由 denyMicrophoneForInputMethods 永久锁死，只能打字不能语音。
+private val PERMITTED_INPUT_METHODS = setOf("com.qianwen.ime")
+
 class LockController(private val context: Context) {
     private val dpm =
         context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
@@ -40,19 +44,53 @@ class LockController(private val context: Context) {
         // 第三方输入法（搜狗/百度等）的键盘工具栏内置浏览器与小游戏，全程不启动 Activity，
         // 守护完全看不见；且输入法包被排除出查杀范围，等于永久豁免区。空列表 = 只允许系统输入法
         setInputMethodsRestricted(true)
+        denyMicrophoneForInputMethods()
         setPersistentHome(true)
         grantNotificationPermission()
     }
 
-    /** restricted=true 只允许系统输入法；false 恢复不限制（家长临时退出期间用自己的输入法） */
+    /**
+     * 全部输入法一律拒绝麦克风：输入法能看到全部输入内容，再加录音能力风险过高。
+     * 覆盖系统预装输入法——它不受 [setInputMethodsRestricted] 约束（系统 IME 恒被允许），
+     * 权限是唯一能管住它的抓手。
+     * 用 Device Owner 权限策略而非 appops 才算彻底：被策略拒绝的权限申请时静默失败、
+     * 不弹窗，用户在设置里也改不回来，跨重启与应用更新都持久。
+     */
+    fun denyMicrophoneForInputMethods() {
+        if (!isDeviceOwner) return
+        inputMethodPackages().forEach { pkg ->
+            runCatching {
+                dpm.setPermissionGrantState(
+                    admin,
+                    pkg,
+                    android.Manifest.permission.RECORD_AUDIO,
+                    DevicePolicyManager.PERMISSION_GRANT_STATE_DENIED,
+                )
+            }.onFailure { android.util.Log.w(TAG, "拒绝 $pkg 麦克风失败", it) }
+        }
+    }
+
+    private fun inputMethodPackages(): Set<String> =
+        context.packageManager
+            .queryIntentServices(Intent("android.view.InputMethod"), 0)
+            .map { it.serviceInfo.packageName }
+            .toSet()
+
+    /**
+     * restricted=true 时只允许 [PERMITTED_INPUT_METHODS] 与系统输入法（系统 IME 无法禁用）；
+     * false 恢复不限制（家长临时退出期间用自己的输入法）。
+     */
     fun setInputMethodsRestricted(restricted: Boolean) {
         if (!isDeviceOwner) return
         runCatching {
-            // 返回 false = 系统拒绝：当前已启用的第三方输入法不在允许列表内时，AOSP 直接
-            // 不做任何改动。丢弃返回值会让「以为封堵了、其实没生效」，必须记日志
-            val ok = dpm.setPermittedInputMethods(admin, if (restricted) emptyList() else null)
+            // 返回 false = 系统拒绝：当前已启用的输入法不在允许列表且非系统 IME 时，
+            // AOSP 直接不做任何改动。丢弃返回值会让「以为封堵了、其实没生效」，必须记日志
+            val ok = dpm.setPermittedInputMethods(
+                admin,
+                if (restricted) PERMITTED_INPUT_METHODS.toList() else null,
+            )
             if (!ok) {
-                android.util.Log.w(TAG, "输入法限制被系统拒绝（需先在设置里切回系统输入法）")
+                android.util.Log.w(TAG, "输入法限制被系统拒绝（有已启用的输入法不在允许清单内）")
             }
         }.onFailure { android.util.Log.w(TAG, "输入法限制设置失败", it) }
     }
