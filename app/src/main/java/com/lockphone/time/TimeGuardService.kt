@@ -83,10 +83,17 @@ class TimeGuardService : Service() {
         val bootTimeMs = serviceStartMs - android.os.SystemClock.elapsedRealtime()
         lastQueryTime = maxOf(serviceStartMs - INITIAL_LOOKBACK_MS, bootTimeMs)
         startForeground(NOTIF_ID, buildNotification())
+        com.lockphone.boot.GuardAlarm.schedule(this)
         scope.launch {
             // 临时退出不跨重启：重启后家长会话已不存在，残留的暂停标志会把持续策略
             // 恰好在最需要的开机空窗期关掉（慢机型上服务可能先于 MainActivity 恢复跑起来）
-            if (isFreshBoot) repo.setGuardPaused(false)
+            if (isFreshBoot) {
+                repo.setGuardPaused(false)
+                // 临时退出状态下重启自愈：临时退出清掉了持久 HOME，若停在该状态重启，
+                // 开机桌面会落回系统桌面、锁定完全失效——这里无条件重建全套锁定策略并夺回桌面
+                lock.applyPolicies(repo.usageSnapshot().whitelist)
+                kickToLauncher()
+            }
             // 开机空窗兜底第一步：守护刚起来先轻杀一轮纯后台进程
             // （抢开的应用此刻可能还在前台杀不掉，10 秒后的强力清杀负责收尾，见 loop）
             withContext(Dispatchers.IO) { appKiller.killBackground(killableVictims()) }
@@ -434,8 +441,11 @@ class TimeGuardService : Service() {
 
     private fun buildNotification(): Notification {
         val mgr = getSystemService(NotificationManager::class.java)
+        // IMPORTANCE_MIN 的前台服务在 vivo 眼里近似可冻结的后台进程，是智能冻结的优先目标；
+        // 升到 LOW（状态栏可见、不响铃）提高进程存活权重。渠道重要性建后不可改，换新 id
+        mgr.deleteNotificationChannel(LEGACY_CHANNEL_ID)
         mgr.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "时间守护", NotificationManager.IMPORTANCE_MIN),
+            NotificationChannel(CHANNEL_ID, "时间守护", NotificationManager.IMPORTANCE_LOW),
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("时间守护运行中")
@@ -455,7 +465,8 @@ class TimeGuardService : Service() {
 
     companion object {
         private const val TAG = "TimeGuard"
-        private const val CHANNEL_ID = "time_guard"
+        private const val LEGACY_CHANNEL_ID = "time_guard"
+        private const val CHANNEL_ID = "time_guard_v2"
         private const val NOTIF_ID = 1002
         private const val TICK_SECONDS = 5
         private const val BOOT_SWEEP_DELAY_MS = 10_000L
