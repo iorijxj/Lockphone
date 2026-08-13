@@ -54,6 +54,10 @@ fun SettingsScreen(
     onOpenWhitelist: () -> Unit,
     usageAccessGranted: Boolean,
     onOpenUsageAccess: () -> Unit,
+    mailConfig: com.lockphone.mail.MailConfig,
+    onMailConfigChange: (com.lockphone.mail.MailConfig) -> Unit,
+    onSendTestMail: () -> Unit,
+    mailTestResult: String?,
 ) {
     var showPinChange by remember { mutableStateOf(false) }
     var showReleaseConfirm by remember { mutableStateOf(false) }
@@ -106,6 +110,12 @@ fun SettingsScreen(
             onWindowRemove = onCurfewWindowRemove,
             killIntervalSec = curfewKillIntervalSec,
             onKillIntervalChange = onCurfewKillIntervalChange,
+        )
+        MailSettingsSection(
+            config = mailConfig,
+            onConfigChange = onMailConfigChange,
+            onSendTest = onSendTestMail,
+            testResult = mailTestResult,
         )
         Button(onClick = onOpenWhitelist, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
             Text("白名单与限时管理 ＞")

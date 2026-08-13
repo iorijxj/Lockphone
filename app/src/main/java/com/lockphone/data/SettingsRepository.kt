@@ -1,6 +1,7 @@
 package com.lockphone.data
 
 import android.content.Context
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -8,6 +9,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.lockphone.mail.MailConfig
 import com.lockphone.security.PinHasher
 import com.lockphone.time.TimeWindow
 import kotlinx.coroutines.flow.Flow
@@ -91,6 +93,9 @@ data class UsageSnapshot(
     val punishSuspended: Set<String>,
 )
 
+const val DEFAULT_MAIL_RECIPIENT = "iorijxj@163.com"
+const val DEFAULT_DAILY_HOUR = 21
+
 const val DEFAULT_KILL_INTERVAL_SEC = 30
 const val MIN_KILL_INTERVAL_SEC = 10
 const val MAX_KILL_INTERVAL_SEC = 300
@@ -131,6 +136,11 @@ class SettingsRepository(private val context: Context) {
         val APP_WINDOWS_WEEKEND = stringPreferencesKey("app_windows_weekend")
         val WINDOW_SUSPENDED = stringSetPreferencesKey("window_suspended")
         val PUNISH_SUSPENDED = stringSetPreferencesKey("punish_suspended")
+        val MAIL_ENABLED = booleanPreferencesKey("mail_enabled")
+        val MAIL_SENDER = stringPreferencesKey("mail_sender")
+        val MAIL_AUTH_CODE = stringPreferencesKey("mail_auth_code")
+        val MAIL_RECIPIENT = stringPreferencesKey("mail_recipient")
+        val MAIL_DAILY_HOUR = intPreferencesKey("mail_daily_hour")
     }
 
     val whitelist: Flow<Set<String>> =
@@ -274,6 +284,29 @@ class SettingsRepository(private val context: Context) {
 
     val punishSuspended: Flow<Set<String>> =
         context.dataStore.data.map { it[Keys.PUNISH_SUSPENDED] ?: emptySet() }
+
+    // 邮件预警配置（授权码由家长在设置页填写，绝不硬编码）
+    val mailConfig: Flow<MailConfig> = context.dataStore.data.map { it.toMailConfig() }
+
+    suspend fun mailConfigNow(): MailConfig = context.dataStore.data.first().toMailConfig()
+
+    private fun Preferences.toMailConfig() = MailConfig(
+        enabled = this[Keys.MAIL_ENABLED] ?: false,
+        senderEmail = this[Keys.MAIL_SENDER] ?: "",
+        authCode = this[Keys.MAIL_AUTH_CODE] ?: "",
+        recipient = this[Keys.MAIL_RECIPIENT] ?: DEFAULT_MAIL_RECIPIENT,
+        dailyHour = (this[Keys.MAIL_DAILY_HOUR] ?: DEFAULT_DAILY_HOUR).coerceIn(0, 23),
+    )
+
+    suspend fun setMailConfig(config: MailConfig) {
+        context.dataStore.edit {
+            it[Keys.MAIL_ENABLED] = config.enabled
+            it[Keys.MAIL_SENDER] = config.senderEmail.trim()
+            it[Keys.MAIL_AUTH_CODE] = config.authCode.trim()
+            it[Keys.MAIL_RECIPIENT] = config.recipient.trim()
+            it[Keys.MAIL_DAILY_HOUR] = config.dailyHour.coerceIn(0, 23)
+        }
+    }
 
     suspend fun setGuardPaused(paused: Boolean) {
         context.dataStore.edit {

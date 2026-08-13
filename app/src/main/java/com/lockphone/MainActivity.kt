@@ -28,13 +28,19 @@ import com.lockphone.ui.SettingsScreen
 import com.lockphone.ui.TempUnlockDialog
 import com.lockphone.ui.WhitelistScreen
 import com.lockphone.ui.WizardScreen
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.ZoneId
+
+private const val PIN_BURST_WINDOW_MS = 10 * 60_000L
+private const val PIN_BURST_THRESHOLD = 5
 
 private enum class Screen { LOADING, WIZARD, LAUNCHER, SETTINGS, WHITELIST }
 
 class MainActivity : ComponentActivity() {
     private val repo by lazy { SettingsRepository(applicationContext) }
+    private val audit by lazy { com.lockphone.audit.AuditLog(applicationContext) }
     private val lock by lazy { LockController(applicationContext) }
     private val appList by lazy { AppListProvider(applicationContext) }
     private val pinGate = PinGate(
@@ -69,6 +75,10 @@ class MainActivity : ComponentActivity() {
             val curfewKillIntervalSec by repo.curfewKillIntervalSec.collectAsState(
                 initial = com.lockphone.data.DEFAULT_KILL_INTERVAL_SEC,
             )
+            val mailConfig by repo.mailConfig.collectAsState(
+                initial = com.lockphone.mail.MailConfig(false, "", "", com.lockphone.data.DEFAULT_MAIL_RECIPIENT, com.lockphone.data.DEFAULT_DAILY_HOUR),
+            )
+            var mailTestResult by remember { mutableStateOf<String?>(null) }
             val scope = rememberCoroutineScope()
             val allApps = remember { appList.launchableApps() }
 
@@ -125,6 +135,7 @@ class MainActivity : ComponentActivity() {
                     onChangePin = { scope.launch { repo.setPin(it) } },
                     onTemporaryExit = {
                         scope.launch {
+                            audit.record(com.lockphone.audit.AuditType.PARENT_EXIT)
                             // 先落盘暂停标志再退出，防守护把家长接下来打开的应用当抢跑目标杀掉
                             repo.setGuardPaused(true)
                             lockPaused.value = true
@@ -134,6 +145,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onRelease = {
                         lockPaused.value = true
+                        // 与 onTemporaryExit 同样先落盘暂停标志：stopLockTask 与 clearDeviceOwner
+                        // 之间守护若跑到 tick，会把这瞬间当成「锁定掉线」误报并踢回
+                        lifecycleScope.launch(kotlinx.coroutines.NonCancellable) { repo.setGuardPaused(true) }
                         // 全部挂起来源（配额/锁定期/时段/惩罚）都要解掉，hide 残留也要清——释放 Device Owner 后就没人能救了
                         (quotaSuspended + curfewSuspendedPkgs + windowSuspendedPkgs + punishSuspendedPkgs)
                             .forEach { lock.setPackageSuspended(it, false) }
@@ -157,6 +171,25 @@ class MainActivity : ComponentActivity() {
                     onCurfewKillIntervalChange = { scope.launch { repo.setCurfewKillIntervalSec(it) } },
                     pinFailures = pinFailures,
                     onOpenWhitelist = { screen = Screen.WHITELIST },
+                    mailConfig = mailConfig,
+                    onMailConfigChange = { scope.launch { repo.setMailConfig(it) } },
+                    onSendTestMail = {
+                        mailTestResult = com.lockphone.ui.SENDING_HINT
+                        scope.launch {
+                            val result = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                com.lockphone.mail.MailSender.send(
+                                    mailConfig,
+                                    "[手机管控] 测试邮件",
+                                    "邮件预警配置成功。异常事件将即时告警，每日 ${mailConfig.dailyHour} 点发送使用汇总。",
+                                )
+                            }
+                            mailTestResult = result.fold(
+                                onSuccess = { "✓ 发送成功，请查收" },
+                                onFailure = { "✗ 失败：${it.message?.take(60)}" },
+                            )
+                        }
+                    },
+                    mailTestResult = mailTestResult,
                     usageAccessGranted = com.lockphone.time.hasUsageStatsAccess(this@MainActivity),
                     onOpenUsageAccess = {
                         scope.launch {
@@ -254,7 +287,11 @@ class MainActivity : ComponentActivity() {
                 gate = pinGate,
                 onVerify = { entered ->
                     val ok = repo.verifyPin(entered)
-                    if (!ok) repo.recordPinFailure(System.currentTimeMillis())
+                    if (!ok) {
+                        val now = System.currentTimeMillis()
+                        repo.recordPinFailure(now)
+                        recordPinFailureAudit(now)
+                    }
                     ok
                 },
                 onSuccess = {
@@ -278,6 +315,23 @@ class MainActivity : ComponentActivity() {
                 },
                 onDismiss = { showTempUnlockDialog = false },
             )
+        }
+    }
+
+    /**
+     * PIN 输错记账：单次只进每日汇总，短时间内连续多次升级为紧急告警
+     * （孩子在试密码，家长应当场知道）。
+     */
+    private suspend fun recordPinFailureAudit(now: Long) {
+        val recent = repo.pinFailures.first().count { now - it <= PIN_BURST_WINDOW_MS }
+        if (recent >= PIN_BURST_THRESHOLD) {
+            audit.record(
+                com.lockphone.audit.AuditType.PIN_FAILURE_BURST,
+                "${PIN_BURST_WINDOW_MS / 60_000} 分钟内 $recent 次",
+                now,
+            )
+        } else {
+            audit.record(com.lockphone.audit.AuditType.PIN_FAILURE, "", now)
         }
     }
 

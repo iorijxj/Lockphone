@@ -48,6 +48,11 @@ class TimeGuardService : Service() {
     private lateinit var appKiller: AppKiller
     private lateinit var quotaNotifier: QuotaNotifier
     private lateinit var floatingHome: com.lockphone.ui.FloatingHomeButton
+    private lateinit var audit: com.lockphone.audit.AuditLog
+    private lateinit var reportDispatcher: com.lockphone.mail.ReportDispatcher
+    private var consecutiveTickErrors = 0
+    private var lastDispatchAt = 0L
+    private var dispatchJob: kotlinx.coroutines.Job? = null
 
     // 前台包名跨 tick 记忆：仅在收到新的 RESUMED 事件时更新，空窗期保持不变，
     // 从而正确统计「停在应用里不动」的时长，堵住旧方案的绕过口子
@@ -102,6 +107,8 @@ class TimeGuardService : Service() {
         appKiller = AppKiller(applicationContext, lock)
         quotaNotifier = QuotaNotifier(applicationContext)
         floatingHome = com.lockphone.ui.FloatingHomeButton(this)
+        audit = com.lockphone.audit.AuditLog(applicationContext)
+        reportDispatcher = com.lockphone.mail.ReportDispatcher(applicationContext, repo, audit)
         serviceStartMs = System.currentTimeMillis()
         // 回放起点不早于本次开机时刻：重启后进程全死，重启前的 RESUMED/FGS 事件是脏状态，
         // 混入会把早已不在跑的包留在 fgsRunning，给持续策略制造永久误杀目标
@@ -120,6 +127,7 @@ class TimeGuardService : Service() {
                 // 开机桌面会落回系统桌面、锁定完全失效——这里无条件重建全套锁定策略并夺回桌面
                 lock.applyPolicies(repo.usageSnapshot().whitelist)
                 kickToLauncher()
+                audit.record(com.lockphone.audit.AuditType.BOOT)
             }
             // 开机空窗兜底第一步：守护刚起来先轻杀一轮纯后台进程
             // （抢开的应用此刻可能还在前台杀不掉，10 秒后的强力清杀负责收尾，见 loop）
@@ -135,10 +143,21 @@ class TimeGuardService : Service() {
             // 锁定/计时/清扫同时失效且服务通知还挂着，外表看不出已瘫痪）
             try {
                 firstRun = tickOnce(firstRun)
+                consecutiveTickErrors = 0
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (t: Throwable) {
                 android.util.Log.e(TAG, "tick 异常，守护继续", t)
+                // 「通知栏显示运行中、实际全线瘫痪」是最坏的失败模式，连续异常必须告警
+                consecutiveTickErrors++
+                if (consecutiveTickErrors == TICK_ERROR_ALERT_THRESHOLD) {
+                    runCatching {
+                        audit.record(
+                            com.lockphone.audit.AuditType.GUARD_EXCEPTION,
+                            t::class.java.simpleName,
+                        )
+                    }
+                }
             }
             // 省电：息屏且无音频播放时没有可计时/可踢回的对象，放慢到 30s；
             // 亮屏广播会立即打断慢等待恢复 5s 快 tick
@@ -180,7 +199,17 @@ class TimeGuardService : Service() {
         guardUsageAccess(now, snapshot, out.suspended)
         enforceSchedule(now, interactive, snapshot, out.suspended)
         // 封锁系统设置入口：孩子无法从设置里关掉使用情况访问权限（家长临时退出期间放行）
-        if (interactive && currentFg in SETTINGS_PACKAGES && !snapshot.guardPaused) kickToLauncher()
+        if (interactive && currentFg in SETTINGS_PACKAGES && !snapshot.guardPaused) {
+            kickToLauncher()
+            audit.record(com.lockphone.audit.AuditType.SETTINGS_BLOCKED, currentFg.orEmpty(), now)
+        }
+        // 锁定掉线自愈：lock task 掉线后「看起来锁着实际没锁」——通知栏、任意应用启动全放开，
+        // 且没有任何迹象。每 tick 检查这个全局不变量，成本极低
+        if (!snapshot.guardPaused && lock.isDeviceOwner && lock.isLockTaskInactive) {
+            kickToLauncher()
+            audit.record(com.lockphone.audit.AuditType.LOCKTASK_LOST, "", now)
+        }
+        dispatchReportsIfDue(now)
 
         // 重启兜底：首轮重新套用仍处挂起态的应用（含时段/惩罚挂起），并强杀防止重启后进程复活
         if (firstRun) {
@@ -229,7 +258,23 @@ class TimeGuardService : Service() {
         lock.applyPolicies(snapshot.whitelist)
         kickToLauncher()
         android.util.Log.i(TAG, "临时退出超时，自动恢复锁定")
+        audit.record(com.lockphone.audit.AuditType.PARENT_EXIT_TIMEOUT, "", now)
         return repo.usageSnapshot()
+    }
+
+    /**
+     * 邮件调度必须脱离 tick 主循环：SMTP 三段超时各 20 秒，网络不通时同步等待会把守护
+     * 卡住近一分钟——恰好是重启抢跑窗口。这里 fire-and-forget 到 IO，并用 job 存活状态
+     * 防止上一轮还没发完就重入。
+     */
+    private fun dispatchReportsIfDue(now: Long) {
+        if (now - lastDispatchAt < DISPATCH_INTERVAL_MS) return
+        if (dispatchJob?.isActive == true) return
+        lastDispatchAt = now
+        dispatchJob = scope.launch(Dispatchers.IO) {
+            runCatching { reportDispatcher.dispatch(now, ZoneId.systemDefault()) }
+                .onFailure { android.util.Log.w(TAG, "邮件调度异常", it) }
+        }
     }
 
     private fun refreshForeground() {
@@ -259,12 +304,13 @@ class TimeGuardService : Service() {
         return if (fgsOk && audio.isMusicActive) setOf(fg) else emptySet()
     }
 
-    private fun enforce(pkg: String) {
+    private suspend fun enforce(pkg: String) {
         lock.setPackageSuspended(pkg, true)
         // 挂起只禁再次打开，杀不掉已在跑的前台服务（音乐继续播的根因），补强杀
         appKiller.forceStop(listOf(pkg))
         kickToLauncher()
         Toast.makeText(this, "「${appLabel(this, pkg)}」今天的时间用完啦", Toast.LENGTH_LONG).show()
+        audit.record(com.lockphone.audit.AuditType.QUOTA_EXCEEDED, appLabel(this, pkg))
     }
 
     private fun kickToLauncher() {
@@ -328,6 +374,7 @@ class TimeGuardService : Service() {
             appKiller.forceStop(victims)
         }
         android.util.Log.i(TAG, "curfew 清扫完成，共 ${victims.size} 个包")
+        audit.record(com.lockphone.audit.AuditType.CURFEW_SWEEP, "${victims.size} 个应用", now)
     }
 
     /** 时段结束/临时解锁：解除锁定期挂起（keepSuspended 里的保持），并兜底清 hide 残留 */
@@ -365,6 +412,7 @@ class TimeGuardService : Service() {
                 }
             }
             quotaNotifier.notifyPermissionLost()
+            audit.record(com.lockphone.audit.AuditType.USAGE_ACCESS_LOST, "已挂起 ${targets.size} 个应用", now)
         } else if (granted && snapshot.punishSuspended.isNotEmpty()) {
             val curfewSuspended = repo.curfewSnapshot().suspendedByCurfew
             val keep = quotaSuspended + snapshot.windowSuspended + curfewSuspended
@@ -374,6 +422,7 @@ class TimeGuardService : Service() {
             repo.setPunishSuspended(emptySet())
             quotaNotifier.cancelPermissionLost()
             android.util.Log.i(TAG, "使用情况访问权限恢复，解除惩罚挂起")
+            audit.record(com.lockphone.audit.AuditType.USAGE_ACCESS_RESTORED, "", now)
         }
     }
 
@@ -418,6 +467,7 @@ class TimeGuardService : Service() {
             kickToLauncher()
             currentFg?.let {
                 Toast.makeText(this, "「${appLabel(this, it)}」现在不在可用时段", Toast.LENGTH_LONG).show()
+                audit.record(com.lockphone.audit.AuditType.SCHEDULE_BLOCKED, appLabel(this, it), now)
             }
         }
     }
@@ -445,6 +495,11 @@ class TimeGuardService : Service() {
         due.forEach { lastPoliceKill[it] = now }
         withContext(Dispatchers.IO) { appKiller.forceStop(due) }
         android.util.Log.i(TAG, "police 强杀: ${due.joinToString()}")
+        audit.record(
+            com.lockphone.audit.AuditType.POLICE_KILL,
+            due.joinToString { appLabel(this, it) },
+            now,
+        )
     }
 
     // 缓存 5 分钟意味着新安装的应用最长 5 分钟后才进入查杀范围（锁定期装应用本身不可行，可接受），
@@ -532,6 +587,8 @@ class TimeGuardService : Service() {
         private const val POLICE_KILL_COOLDOWN_MS = 30_000L
         private const val PUNISH_KILL_INTERVAL_MS = 30_000L
         private const val GUARD_PAUSE_TIMEOUT_MS = 15 * 60_000L
+        private const val TICK_ERROR_ALERT_THRESHOLD = 3
+        private const val DISPATCH_INTERVAL_MS = 60_000L
 
         // 承载「使用情况访问」等权限开关的系统入口，孩子打开即踢回（家长临时退出期间放行）
         private val SETTINGS_PACKAGES = setOf(

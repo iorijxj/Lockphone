@@ -54,6 +54,10 @@ class LockController(private val context: Context) {
         }.onFailure { android.util.Log.w(TAG, "自动授予通知权限失败，限额通知将降级为 Toast", it) }
     }
 
+    /** lock task 是否已掉线（用于守护每 tick 校验「看起来锁着实际没锁」的静默失效） */
+    val isLockTaskInactive: Boolean
+        get() = am.lockTaskModeState == ActivityManager.LOCK_TASK_MODE_NONE
+
     fun enterLockTask(activity: Activity) {
         if (!isDeviceOwner) return
         if (am.lockTaskModeState == ActivityManager.LOCK_TASK_MODE_NONE) {

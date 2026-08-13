@@ -1,0 +1,47 @@
+package com.lockphone.audit
+
+/**
+ * 可审计事件类型。urgent = 需要立即邮件告警（管控被削弱或有人在主动突破），
+ * 其余只进每日汇总。label 直接用于邮件正文。
+ */
+enum class AuditType(val label: String, val urgent: Boolean) {
+    PIN_FAILURE("家长 PIN 输错", false),
+    PIN_FAILURE_BURST("PIN 连续多次输错（疑似试密码）", true),
+    USAGE_ACCESS_LOST("使用情况访问权限被关闭", true),
+    USAGE_ACCESS_RESTORED("使用情况访问权限已恢复", false),
+    LOCKTASK_LOST("锁定桌面掉线，已自动恢复", true),
+    GUARD_EXCEPTION("守护循环连续异常", true),
+    PARENT_EXIT_TIMEOUT("临时退出超时，已自动恢复锁定", true),
+    SETTINGS_BLOCKED("拦截打开系统设置", false),
+    SCHEDULE_BLOCKED("时段外启动被拦截", false),
+    QUOTA_EXCEEDED("应用限额用完已锁定", false),
+    CURFEW_SWEEP("锁定期清扫", false),
+    POLICE_KILL("强杀越界应用", false),
+    BOOT("设备开机", false),
+    PARENT_EXIT("家长临时退出锁定", false),
+    ;
+
+    companion object {
+        fun fromName(name: String): AuditType? = entries.firstOrNull { it.name == name }
+    }
+}
+
+data class AuditEvent(
+    val timestampMillis: Long,
+    val type: AuditType,
+    /** 附加信息（应用名、剩余分钟等），可为空 */
+    val detail: String = "",
+) {
+    /** 持久化行格式：ts|TYPE|detail（detail 内的 | 与换行已在写入前清理） */
+    fun encode(): String = "$timestampMillis|${type.name}|$detail"
+
+    companion object {
+        fun decode(line: String): AuditEvent? {
+            val parts = line.split("|", limit = 3)
+            if (parts.size < 3) return null
+            val ts = parts[0].toLongOrNull() ?: return null
+            val type = AuditType.fromName(parts[1]) ?: return null
+            return AuditEvent(ts, type, parts[2])
+        }
+    }
+}
