@@ -3,6 +3,7 @@ package com.lockphone.apps
 import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.provider.Settings
 import com.lockphone.admin.LockController
@@ -35,6 +36,17 @@ class AppKiller(private val context: Context, private val lock: LockController) 
                 it.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
             }
             .map { it.packageName }
+            .toSet()
+
+    /** 有桌面图标、可被孩子主动打开的包（含 vivo 浏览器/应用商店/快应用等系统应用）。
+     *  用它做踢回判据，天然排除来电界面、权限弹窗这类无图标的系统组件，不会误踢。 */
+    fun launchablePackages(): Set<String> =
+        context.packageManager
+            .queryIntentActivities(
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),
+                0,
+            )
+            .map { it.activityInfo.packageName }
             .toSet()
 
     /** 当前默认输入法所在包，杀掉会导致无法输入 */

@@ -56,7 +56,7 @@ class TimeGuardService : Service() {
 
     // 前台包名跨 tick 记忆：仅在收到新的 RESUMED 事件时更新，空窗期保持不变，
     // 从而正确统计「停在应用里不动」的时长，堵住旧方案的绕过口子
-    private var currentFg: String? = null
+    private val tracker = ForegroundTracker()
     // 有前台服务在跑的包（API 29+ 由 UsageEvents 维护），用于识别息屏后台播放
     private val fgsRunning = mutableSetOf<String>()
     private var lastQueryTime = 0L
@@ -68,10 +68,14 @@ class TimeGuardService : Service() {
     // 可杀第三方包缓存（枚举安装包较重，不宜每 tick 两次 PM 全量查询）
     private var cachedVictims: Set<String> = emptySet()
     private var victimsCachedAt = 0L
+    private var cachedLaunchable: Set<String> = emptySet()
+    private var launchableCachedAt = 0L
     // 持续策略逐包杀冷却：杀不死（ROM 拒绝/事件残留）时避免每 tick 打 hide 脉冲
     private val lastPoliceKill = mutableMapOf<String, Long>()
     // 惩罚模式全量盲杀节流
     private var lastPunishKill = 0L
+    // 踢回逐包冷却
+    private val lastKickAt = mutableMapOf<String, Long>()
     // 亮屏即时唤醒信号：息屏慢 tick 期间点亮屏幕立刻恢复快 tick
     @Volatile private var wakeSignal: CompletableDeferred<Unit>? = null
 
@@ -173,7 +177,7 @@ class TimeGuardService : Service() {
     private suspend fun tickOnce(firstRun: Boolean): Boolean {
         refreshForeground()
         val interactive = power.isInteractive
-        val fg = if (!interactive) null else currentFg?.takeIf { it != packageName }
+        val fg = if (!interactive) null else visiblePkgs.firstOrNull()
         val now = System.currentTimeMillis()
         // 回收要在读快照之前完成，否则本 tick 后续判定仍拿着 guardPaused=true 的旧快照，
         // 「已恢复锁定」却整轮不执行任何管控
@@ -198,10 +202,25 @@ class TimeGuardService : Service() {
         police(now, interactive, snapshot)
         guardUsageAccess(now, snapshot, out.suspended)
         enforceSchedule(now, interactive, snapshot, out.suspended)
-        // 封锁系统设置入口：孩子无法从设置里关掉使用情况访问权限（家长临时退出期间放行）
-        if (interactive && currentFg in SETTINGS_PACKAGES && !snapshot.guardPaused) {
-            kickToLauncher()
-            audit.record(com.lockphone.audit.AuditType.SETTINGS_BLOCKED, currentFg.orEmpty(), now)
+        // 封锁一切非白名单的可打开应用（系统设置、vivo 浏览器/应用商店/快应用/游戏中心等）。
+        // 判据用「有桌面图标」而非包名清单：既覆盖全部系统应用，又天然排除来电界面、
+        // 权限弹窗这类无图标的系统组件，不会误踢
+        if (interactive && !snapshot.guardPaused) {
+            val intruders = visiblePkgs.filter {
+                it !in snapshot.whitelist && it !in ALWAYS_ALLOWED && it in cachedLaunchable(now)
+            }
+            // 逐包冷却：系统应用踢回后不会消失（只是回到后台），无冷却会每 tick 打一次
+            // startActivity；冷却也给「白名单应用跳到选择器再返回」留出缓冲
+            val due = intruders.filter { now - (lastKickAt[it] ?: 0L) >= KICK_COOLDOWN_MS }
+            if (due.isNotEmpty()) {
+                due.forEach { lastKickAt[it] = now }
+                kickToLauncher()
+                audit.record(
+                    com.lockphone.audit.AuditType.SETTINGS_BLOCKED,
+                    due.joinToString { appLabel(this, it) },
+                    now,
+                )
+            }
         }
         // 锁定掉线自愈：lock task 掉线后「看起来锁着实际没锁」——通知栏、任意应用启动全放开，
         // 且没有任何迹象。每 tick 检查这个全局不变量，成本极低
@@ -215,7 +234,7 @@ class TimeGuardService : Service() {
         if (firstRun) {
             val allSuspended = out.suspended + snapshot.windowSuspended + snapshot.punishSuspended
             allSuspended.forEach { lock.setPackageSuspended(it, true) }
-            appKiller.forceStop(allSuspended)
+            forceStopTracked(allSuspended)
         }
 
         // 跨天解挂只解「仅因配额挂起」的：时段外/惩罚中的应用保持挂起
@@ -283,31 +302,44 @@ class TimeGuardService : Service() {
         val e = UsageEvents.Event()
         while (events.getNextEvent(e)) {
             when (e.eventType) {
-                UsageEvents.Event.ACTIVITY_RESUMED -> currentFg = e.packageName
                 UsageEvents.Event.FOREGROUND_SERVICE_START -> fgsRunning += e.packageName
                 UsageEvents.Event.FOREGROUND_SERVICE_STOP -> fgsRunning -= e.packageName
+                else -> tracker.onEvent(e.eventType, e.packageName, e.className.orEmpty())
             }
         }
         lastQueryTime = now
     }
 
+    /** 当前可见应用集合（不含本 APP）。分屏/小窗时可能多于一个。 */
+    private val visiblePkgs: Set<String>
+        get() = tracker.visiblePackages - packageName
+
     /**
-     * 本 tick 活跃应用集合。亮屏取前台应用；息屏时，若息屏前的前台应用仍在放音频
-     * 且有前台服务在跑（API 28 无 FGS 事件，退化为只查音频），视为后台播放继续计时——
-     * 堵住「锁屏听歌不耗额度」的绕过口子。
-     * 已知局限：切到 A 应用时 B 在后台放歌，B 无法归因不计时，由到点强杀与 curfew 清扫兜底。
+     * 强杀统一入口：被 force-stop 的应用不再发 PAUSED/STOPPED，必须同步告知 tracker，
+     * 否则死包永久留在可见集合里，每 tick 误判为「孩子还在用」→ 无限踢回 + 凭空扣配额。
+     */
+    private fun forceStopTracked(pkgs: Collection<String>) {
+        if (pkgs.isEmpty()) return
+        appKiller.forceStop(pkgs)
+        tracker.onKilled(pkgs)
+    }
+
+    /**
+     * 本 tick 活跃应用集合。亮屏取全部可见应用（分屏/小窗下同时计时）；息屏时，
+     * 最近前台过且仍在放音频、有前台服务在跑的包（API 28 无 FGS 事件，退化为只查音频）
+     * 视为后台播放继续计时——堵住「锁屏听歌不耗额度」的绕过口子。
      */
     private fun activePkgs(interactive: Boolean): Set<String> {
-        val fg = currentFg?.takeIf { it != packageName } ?: return emptySet()
-        if (interactive) return setOf(fg)
-        val fgsOk = if (Build.VERSION.SDK_INT >= 29) fg in fgsRunning else true
-        return if (fgsOk && audio.isMusicActive) setOf(fg) else emptySet()
+        if (interactive) return visiblePkgs
+        if (!audio.isMusicActive) return emptySet()
+        val candidates = tracker.backgroundCandidates - packageName
+        return if (Build.VERSION.SDK_INT >= 29) candidates.intersect(fgsRunning) else candidates
     }
 
     private suspend fun enforce(pkg: String) {
         lock.setPackageSuspended(pkg, true)
         // 挂起只禁再次打开，杀不掉已在跑的前台服务（音乐继续播的根因），补强杀
-        appKiller.forceStop(listOf(pkg))
+        forceStopTracked(listOf(pkg))
         kickToLauncher()
         Toast.makeText(this, "「${appLabel(this, pkg)}」今天的时间用完啦", Toast.LENGTH_LONG).show()
         audit.record(com.lockphone.audit.AuditType.QUOTA_EXCEEDED, appLabel(this, pkg))
@@ -352,7 +384,7 @@ class TimeGuardService : Service() {
         }
         // 踢回条件放宽到「前台不是本 APP」：不依赖 fg 探测结果，startActivity 被 ROM
         // 拦截时也会每 tick 重试；真正的兜底是下面清扫把前台应用直接杀掉、跌回锁定桌面
-        if (interactive && currentFg != packageName) kickToLauncher()
+        if (interactive && visiblePkgs.isNotEmpty()) kickToLauncher()
         if (KillPlanner.sweepDue(now, lastKillSweep, snap.killIntervalSec)) {
             curfewSweep(now, snap.suspendedByCurfew)
             lastKillSweep = now
@@ -371,7 +403,7 @@ class TimeGuardService : Service() {
         withContext(Dispatchers.IO) {
             lock.setPackagesSuspended(victims, true)
             appKiller.killBackground(victims)
-            appKiller.forceStop(victims)
+            forceStopTracked(victims)
         }
         android.util.Log.i(TAG, "curfew 清扫完成，共 ${victims.size} 个包")
         audit.record(com.lockphone.audit.AuditType.CURFEW_SWEEP, "${victims.size} 个应用", now)
@@ -408,7 +440,7 @@ class TimeGuardService : Service() {
                 lock.setPackagesSuspended(targets, true)
                 if (now - lastPunishKill >= PUNISH_KILL_INTERVAL_MS) {
                     lastPunishKill = now
-                    appKiller.forceStop(targets)
+                    forceStopTracked(targets)
                 }
             }
             quotaNotifier.notifyPermissionLost()
@@ -451,24 +483,24 @@ class TimeGuardService : Service() {
             val keep = quotaSuspended + freshPunish + curfewSuspended
             withContext(Dispatchers.IO) {
                 lock.setPackagesSuspended(newlyBlocked, true)
-                appKiller.forceStop(newlyBlocked)
+                forceStopTracked(newlyBlocked)
                 lock.setPackagesSuspended(newlyFree - keep, false)
             }
             android.util.Log.i(TAG, "时段执行：封锁 $newlyBlocked，恢复 $newlyFree")
         }
         // 持续收口：时段外应用仍在跑（挂起杀不掉存量前台服务）→ 节流强杀
-        val offenders = blocked.intersect(fgsRunning + setOfNotNull(currentFg))
+        val offenders = blocked.intersect(fgsRunning + visiblePkgs)
         val due = offenders.filter { now - (lastPoliceKill[it] ?: 0L) >= POLICE_KILL_COOLDOWN_MS }
         if (due.isNotEmpty()) {
             due.forEach { lastPoliceKill[it] = now }
-            withContext(Dispatchers.IO) { appKiller.forceStop(due) }
+            withContext(Dispatchers.IO) { forceStopTracked(due) }
         }
-        if (interactive && currentFg in blocked) {
+        val blockedVisible = blocked.intersect(visiblePkgs)
+        if (interactive && blockedVisible.isNotEmpty()) {
             kickToLauncher()
-            currentFg?.let {
-                Toast.makeText(this, "「${appLabel(this, it)}」现在不在可用时段", Toast.LENGTH_LONG).show()
-                audit.record(com.lockphone.audit.AuditType.SCHEDULE_BLOCKED, appLabel(this, it), now)
-            }
+            val names = blockedVisible.joinToString { appLabel(this, it) }
+            Toast.makeText(this, "「$names」现在不在可用时段", Toast.LENGTH_LONG).show()
+            audit.record(com.lockphone.audit.AuditType.SCHEDULE_BLOCKED, names, now)
         }
     }
 
@@ -483,17 +515,19 @@ class TimeGuardService : Service() {
     private suspend fun police(now: Long, interactive: Boolean, snapshot: UsageSnapshot) {
         if (snapshot.guardPaused || !lock.isDeviceOwner) return
         val victims = cachedVictims(now)
-        val fg = currentFg
+        val visible = visiblePkgs
         val offenders = mutableSetOf<String>()
-        if (fg != null && fg in victims && fg !in snapshot.whitelist) {
-            offenders += fg
+        // 分屏下可见的每个包都要判定：只看最后 resume 的那个会放过并排跑着的非白名单应用
+        val visibleOffenders = visible.filter { it in victims && it !in snapshot.whitelist }
+        if (visibleOffenders.isNotEmpty()) {
+            offenders += visibleOffenders
             if (interactive) kickToLauncher()
         }
-        offenders += victims.intersect(fgsRunning) - setOfNotNull(fg)
+        offenders += victims.intersect(fgsRunning) - visible
         val due = offenders.filter { now - (lastPoliceKill[it] ?: 0L) >= POLICE_KILL_COOLDOWN_MS }
         if (due.isEmpty()) return
         due.forEach { lastPoliceKill[it] = now }
-        withContext(Dispatchers.IO) { appKiller.forceStop(due) }
+        withContext(Dispatchers.IO) { forceStopTracked(due) }
         android.util.Log.i(TAG, "police 强杀: ${due.joinToString()}")
         audit.record(
             com.lockphone.audit.AuditType.POLICE_KILL,
@@ -512,14 +546,23 @@ class TimeGuardService : Service() {
         return cachedVictims
     }
 
+    /** 可打开应用清单同样按 PM 全量查询，缓存复用同一间隔 */
+    private suspend fun cachedLaunchable(now: Long): Set<String> {
+        if (now - launchableCachedAt >= VICTIMS_CACHE_MS) {
+            cachedLaunchable = withContext(Dispatchers.IO) { appKiller.launchablePackages() }
+            launchableCachedAt = now
+        }
+        return cachedLaunchable
+    }
+
     /** 开机清扫：先轻杀全部第三方，再强杀探测到仍活跃的顽固包（前台服务，
      *  strongKillFg=true 时含前台应用）。包枚举与逐包 Binder 调用较重，切到 IO 线程避免卡桌面。 */
     private suspend fun killAllBackground(strongKillFg: Boolean) {
-        val fgExtra = if (strongKillFg) setOfNotNull(currentFg) else emptySet()
+        val fgExtra = if (strongKillFg) visiblePkgs else emptySet()
         withContext(Dispatchers.IO) {
             val victims = killableVictims()
             appKiller.killBackground(victims)
-            appKiller.forceStop(victims.intersect(fgsRunning + fgExtra))
+            forceStopTracked(victims.intersect(fgsRunning + fgExtra))
         }
     }
 
@@ -589,12 +632,17 @@ class TimeGuardService : Service() {
         private const val GUARD_PAUSE_TIMEOUT_MS = 15 * 60_000L
         private const val TICK_ERROR_ALERT_THRESHOLD = 3
         private const val DISPATCH_INTERVAL_MS = 60_000L
+        private const val KICK_COOLDOWN_MS = 15_000L
 
-        // 承载「使用情况访问」等权限开关的系统入口，孩子打开即踢回（家长临时退出期间放行）
-        private val SETTINGS_PACKAGES = setOf(
-            "com.android.settings",
-            "com.iqoo.secure",
-            "com.vivo.permissionmanager",
+        // 通讯类应用即使不在白名单也绝不踢回：这些界面有桌面图标，踢回会导致接不了电话、
+        // 关不掉闹钟——属于「手机不可用」级别的误伤，安全底线必须留出
+        private val ALWAYS_ALLOWED = setOf(
+            "com.android.dialer",
+            "com.android.contacts",
+            "com.android.incallui",
+            "com.android.phone",
+            "com.android.server.telecom",
+            "com.android.emergency",
         )
 
         // 开机后 10 分钟内启动的服务视为「刚开机」（旧手机启动慢，窗口放宽）

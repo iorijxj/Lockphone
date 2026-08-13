@@ -37,8 +37,24 @@ class LockController(private val context: Context) {
         dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_DATE_TIME)
         dpm.addUserRestriction(admin, UserManager.DISALLOW_ADD_USER)
         dpm.setAutoTimeRequired(admin, true)
+        // 第三方输入法（搜狗/百度等）的键盘工具栏内置浏览器与小游戏，全程不启动 Activity，
+        // 守护完全看不见；且输入法包被排除出查杀范围，等于永久豁免区。空列表 = 只允许系统输入法
+        setInputMethodsRestricted(true)
         setPersistentHome(true)
         grantNotificationPermission()
+    }
+
+    /** restricted=true 只允许系统输入法；false 恢复不限制（家长临时退出期间用自己的输入法） */
+    fun setInputMethodsRestricted(restricted: Boolean) {
+        if (!isDeviceOwner) return
+        runCatching {
+            // 返回 false = 系统拒绝：当前已启用的第三方输入法不在允许列表内时，AOSP 直接
+            // 不做任何改动。丢弃返回值会让「以为封堵了、其实没生效」，必须记日志
+            val ok = dpm.setPermittedInputMethods(admin, if (restricted) emptyList() else null)
+            if (!ok) {
+                android.util.Log.w(TAG, "输入法限制被系统拒绝（需先在设置里切回系统输入法）")
+            }
+        }.onFailure { android.util.Log.w(TAG, "输入法限制设置失败", it) }
     }
 
     /** Device Owner 自动授予本 APP 通知权限（Android 13+ 运行时权限），免用户弹窗 */
@@ -69,7 +85,10 @@ class LockController(private val context: Context) {
         if (am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE) {
             activity.stopLockTask()
         }
-        if (isDeviceOwner) setPersistentHome(false)
+        if (isDeviceOwner) {
+            setPersistentHome(false)
+            setInputMethodsRestricted(false)
+        }
         val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
         val other = context.packageManager
             .queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
@@ -134,6 +153,7 @@ class LockController(private val context: Context) {
 
     fun releaseDeviceOwner() {
         if (!isDeviceOwner) return
+        setInputMethodsRestricted(false)
         dpm.clearUserRestriction(admin, UserManager.DISALLOW_SAFE_BOOT)
         dpm.clearUserRestriction(admin, UserManager.DISALLOW_FACTORY_RESET)
         dpm.clearUserRestriction(admin, UserManager.DISALLOW_ADJUST_VOLUME)
