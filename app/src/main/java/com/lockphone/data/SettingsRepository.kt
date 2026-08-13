@@ -40,6 +40,23 @@ private fun decodeIntMap(s: String?): Map<String, Int> =
 private fun encodeWindows(list: List<TimeWindow>): String =
     list.joinToString(",") { "${it.startMinute}-${it.endMinute}" }
 
+// pkg → 时段串（如 "com.a=510-1350,600-700"），按首个 '=' 切分（包名不含 '='）
+private fun encodeWindowsMap(m: Map<String, List<TimeWindow>>): String =
+    m.entries.joinToString("\n") { "${it.key}=${encodeWindows(it.value)}" }
+
+private fun decodeWindowsMap(s: String?): Map<String, List<TimeWindow>> =
+    s?.split("\n")
+        ?.filter { it.isNotBlank() }
+        ?.mapNotNull { line ->
+            val i = line.indexOf('=')
+            if (i <= 0) return@mapNotNull null
+            val windows = decodeWindows(line.substring(i + 1))
+            if (windows.isEmpty()) return@mapNotNull null
+            line.substring(0, i) to windows
+        }
+        ?.toMap()
+        ?: emptyMap()
+
 private fun decodeWindows(s: String?): List<TimeWindow> =
     s?.split(",")
         ?.filter { it.isNotBlank() }
@@ -62,6 +79,14 @@ data class UsageSnapshot(
     val whitelist: Set<String>,
     /** 家长临时退出锁定期间置 true，持续策略（police）暂停，避免误杀家长在用的应用 */
     val guardPaused: Boolean,
+    /** 每应用工作日可用时段；无条目 = 全天可用 */
+    val weekdayWindows: Map<String, List<TimeWindow>>,
+    /** 每应用周末（周六日）可用时段；无条目 = 全天可用 */
+    val weekendWindows: Map<String, List<TimeWindow>>,
+    /** 因时段外被挂起的应用（时段恢复按此解挂） */
+    val windowSuspended: Set<String>,
+    /** 因使用情况访问权限被关而惩罚性挂起的应用（权限恢复按此解挂） */
+    val punishSuspended: Set<String>,
 )
 
 const val DEFAULT_KILL_INTERVAL_SEC = 30
@@ -99,6 +124,10 @@ class SettingsRepository(private val context: Context) {
         val CURFEW_KILL_INTERVAL_SEC = intPreferencesKey("curfew_kill_interval_sec")
         val CURFEW_SUSPENDED = stringSetPreferencesKey("curfew_suspended")
         val GUARD_PAUSED = booleanPreferencesKey("guard_paused")
+        val APP_WINDOWS_WEEKDAY = stringPreferencesKey("app_windows_weekday")
+        val APP_WINDOWS_WEEKEND = stringPreferencesKey("app_windows_weekend")
+        val WINDOW_SUSPENDED = stringSetPreferencesKey("window_suspended")
+        val PUNISH_SUSPENDED = stringSetPreferencesKey("punish_suspended")
     }
 
     val whitelist: Flow<Set<String>> =
@@ -197,8 +226,50 @@ class SettingsRepository(private val context: Context) {
             quota = decodeIntMap(prefs[Keys.APP_QUOTA]),
             whitelist = prefs[Keys.WHITELIST] ?: emptySet(),
             guardPaused = prefs[Keys.GUARD_PAUSED] ?: false,
+            weekdayWindows = decodeWindowsMap(prefs[Keys.APP_WINDOWS_WEEKDAY]),
+            weekendWindows = decodeWindowsMap(prefs[Keys.APP_WINDOWS_WEEKEND]),
+            windowSuspended = prefs[Keys.WINDOW_SUSPENDED] ?: emptySet(),
+            punishSuspended = prefs[Keys.PUNISH_SUSPENDED] ?: emptySet(),
         )
     }
+
+    // 每应用可用时段（工作日/周末两组），供 UI 观察编辑
+    val appWindowsWeekday: Flow<Map<String, List<TimeWindow>>> =
+        context.dataStore.data.map { decodeWindowsMap(it[Keys.APP_WINDOWS_WEEKDAY]) }
+
+    val appWindowsWeekend: Flow<Map<String, List<TimeWindow>>> =
+        context.dataStore.data.map { decodeWindowsMap(it[Keys.APP_WINDOWS_WEEKEND]) }
+
+    /** 设置某应用某组（工作日/周末）的可用时段；空列表 = 删除条目（全天可用） */
+    suspend fun setAppWindows(pkg: String, weekend: Boolean, windows: List<TimeWindow>) {
+        val key = if (weekend) Keys.APP_WINDOWS_WEEKEND else Keys.APP_WINDOWS_WEEKDAY
+        context.dataStore.edit { prefs ->
+            val map = decodeWindowsMap(prefs[key]).toMutableMap()
+            if (windows.isEmpty()) map.remove(pkg) else map[pkg] = windows
+            prefs[key] = encodeWindowsMap(map)
+        }
+    }
+
+    suspend fun setWindowSuspended(pkgs: Set<String>) {
+        context.dataStore.edit { it[Keys.WINDOW_SUSPENDED] = pkgs }
+    }
+
+    /** 清除某应用的时段挂起标记（改时段/取消白名单时用，避免永久挂死） */
+    suspend fun clearWindowSuspended(pkg: String) {
+        context.dataStore.edit {
+            it[Keys.WINDOW_SUSPENDED] = (it[Keys.WINDOW_SUSPENDED] ?: emptySet()) - pkg
+        }
+    }
+
+    val windowSuspended: Flow<Set<String>> =
+        context.dataStore.data.map { it[Keys.WINDOW_SUSPENDED] ?: emptySet() }
+
+    suspend fun setPunishSuspended(pkgs: Set<String>) {
+        context.dataStore.edit { it[Keys.PUNISH_SUSPENDED] = pkgs }
+    }
+
+    val punishSuspended: Flow<Set<String>> =
+        context.dataStore.data.map { it[Keys.PUNISH_SUSPENDED] ?: emptySet() }
 
     suspend fun setGuardPaused(paused: Boolean) {
         context.dataStore.edit { it[Keys.GUARD_PAUSED] = paused }

@@ -23,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lockphone.apps.AppEntry
+import com.lockphone.time.TimeWindow
 
 /** 白名单与限时管理二级页：整页全屏滚动，最大化可操作区域 */
 @Composable
@@ -35,6 +36,9 @@ fun WhitelistScreen(
     quotaSuspended: Set<String>,
     onSetQuota: (String, Int?) -> Unit,
     onAddBonus: (String, Int) -> Unit,
+    appWindowsWeekday: Map<String, List<TimeWindow>>,
+    appWindowsWeekend: Map<String, List<TimeWindow>>,
+    onSetWindows: (String, Boolean, List<TimeWindow>) -> Unit,
     onBack: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
@@ -66,10 +70,39 @@ fun WhitelistScreen(
                             onSetQuota = onSetQuota,
                             onAddBonus = onAddBonus,
                         )
+                        AppWindowsControls(
+                            pkg = app.packageName,
+                            weekdayWindows = appWindowsWeekday[app.packageName] ?: emptyList(),
+                            weekendWindows = appWindowsWeekend[app.packageName] ?: emptyList(),
+                            onSetWindows = onSetWindows,
+                        )
                     }
                 }
             }
         }
+    }
+}
+
+/** 每应用可用时段编辑：工作日/周末各一组，未添加 = 全天可用 */
+@Composable
+private fun AppWindowsControls(
+    pkg: String,
+    weekdayWindows: List<TimeWindow>,
+    weekendWindows: List<TimeWindow>,
+    onSetWindows: (String, Boolean, List<TimeWindow>) -> Unit,
+) {
+    Column(modifier = Modifier.padding(start = 48.dp)) {
+        Text("可用时段（未添加 = 全天可用）", fontSize = 12.sp)
+        TimeWindowListEditor(
+            label = "工作日",
+            windows = weekdayWindows,
+            onWindowsChange = { onSetWindows(pkg, false, it) },
+        )
+        TimeWindowListEditor(
+            label = "周末",
+            windows = weekendWindows,
+            onWindowsChange = { onSetWindows(pkg, true, it) },
+        )
     }
 }
 

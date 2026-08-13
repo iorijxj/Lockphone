@@ -175,13 +175,6 @@ fun SettingsScreen(
     }
 }
 
-private val HHMM_PATTERN = Regex("^([01]\\d|2[0-3]):([0-5]\\d)$")
-
-private fun hhmmToMinute(s: String): Int? =
-    HHMM_PATTERN.matchEntire(s)?.let { it.groupValues[1].toInt() * 60 + it.groupValues[2].toInt() }
-
-private fun minuteToHHmm(m: Int): String = "%02d:%02d".format(m / 60, m % 60)
-
 @Composable
 private fun CurfewSettingsSection(
     enabled: Boolean,
@@ -199,7 +192,7 @@ private fun CurfewSettingsSection(
     }
     if (!enabled) return
     windows.forEachIndexed { index, window ->
-        CurfewWindowRow(
+        TimeWindowRow(
             window = window,
             onChange = { onWindowUpdate(index, it) },
             onDelete = { onWindowRemove(index) },
@@ -230,42 +223,3 @@ private fun KillIntervalRow(intervalSec: Int, onChange: (Int) -> Unit) {
     }
 }
 
-@Composable
-private fun CurfewWindowRow(
-    window: TimeWindow,
-    onChange: (TimeWindow) -> Unit,
-    onDelete: () -> Unit,
-) {
-    var startText by remember(window) { mutableStateOf(minuteToHHmm(window.startMinute)) }
-    var endText by remember(window) { mutableStateOf(minuteToHHmm(window.endMinute)) }
-    // 提交时同时取两个输入框的最新值，避免用过期的 window 字段互相覆盖；起止相同视为无效不提交
-    fun commit() {
-        val start = hhmmToMinute(startText) ?: return
-        val end = hhmmToMinute(endText) ?: return
-        if (start != end) onChange(TimeWindow(start, end))
-    }
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 8.dp)) {
-        OutlinedTextField(
-            value = startText,
-            onValueChange = {
-                startText = it.filter { c -> c.isDigit() || c == ':' }.take(5)
-                commit()
-            },
-            label = { Text("开始") },
-            singleLine = true,
-            modifier = Modifier.width(96.dp),
-        )
-        Text("至", modifier = Modifier.padding(horizontal = 8.dp))
-        OutlinedTextField(
-            value = endText,
-            onValueChange = {
-                endText = it.filter { c -> c.isDigit() || c == ':' }.take(5)
-                commit()
-            },
-            label = { Text("结束") },
-            singleLine = true,
-            modifier = Modifier.width(96.dp),
-        )
-        TextButton(onClick = onDelete) { Text("删除") }
-    }
-}

@@ -37,6 +37,27 @@ class QuotaNotifier(private val context: Context) {
         show(pkg, "「${appLabel(context, pkg)}」只剩 $remainingMinutes 分钟了", "时间到会自动锁定，请尽快收尾")
     }
 
+    /** 惩罚模式常驻通知：使用情况访问权限被关期间挂在通知栏，恢复授权后取消 */
+    fun notifyPermissionLost() {
+        if (!mgr.areNotificationsEnabled()) {
+            Toast.makeText(context, "使用情况访问权限被关闭，受限应用已全部锁定", Toast.LENGTH_LONG).show()
+            return
+        }
+        val notif = Notification.Builder(context, CHANNEL_ID)
+            .setContentTitle("使用情况访问权限被关闭")
+            .setContentText("受限应用已全部锁定，重新授权后自动恢复")
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setColor(ALERT_COLOR)
+            .setCategory(Notification.CATEGORY_ALARM)
+            .setOngoing(true)
+            .build()
+        mgr.notify(PERMISSION_TAG, NOTIF_ID, notif)
+    }
+
+    fun cancelPermissionLost() {
+        mgr.cancel(PERMISSION_TAG, NOTIF_ID)
+    }
+
     private fun show(pkg: String, title: String, text: String) {
         if (!mgr.areNotificationsEnabled()) {
             Toast.makeText(context, "$title，$text", Toast.LENGTH_LONG).show()
@@ -57,6 +78,7 @@ class QuotaNotifier(private val context: Context) {
     companion object {
         private const val CHANNEL_ID = "quota_alert"
         private const val NOTIF_ID = 3001
+        private const val PERMISSION_TAG = "usage_access_lost"
         private const val ALERT_COLOR = 0xFFFF3B30.toInt()
     }
 }

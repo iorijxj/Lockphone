@@ -61,6 +61,8 @@ class TimeGuardService : Service() {
     private var victimsCachedAt = 0L
     // 持续策略逐包杀冷却：杀不死（ROM 拒绝/事件残留）时避免每 tick 打 hide 脉冲
     private val lastPoliceKill = mutableMapOf<String, Long>()
+    // 惩罚模式全量盲杀节流
+    private var lastPunishKill = 0L
 
     // 服务是「刚开机」启动的（而非白天被系统杀掉后重建），决定 10 秒清扫是否连前台一起强杀
     private val isFreshBoot: Boolean
@@ -131,16 +133,23 @@ class TimeGuardService : Service() {
         )
 
         // 用 tick 计算后的配额挂起集（含本轮刚超额的）做 curfew 解挂排除，避免时序上误解挂
-        handleCurfew(now, interactive, out.suspended)
+        handleCurfew(now, interactive, out.suspended, snapshot)
         police(now, interactive, snapshot)
+        guardUsageAccess(now, snapshot, out.suspended)
+        enforceSchedule(now, interactive, snapshot, out.suspended)
+        // 封锁系统设置入口：孩子无法从设置里关掉使用情况访问权限（家长临时退出期间放行）
+        if (interactive && currentFg in SETTINGS_PACKAGES && !snapshot.guardPaused) kickToLauncher()
 
-        // 重启兜底：首轮重新套用仍处挂起态的应用，并强杀防止重启后进程复活
+        // 重启兜底：首轮重新套用仍处挂起态的应用（含时段/惩罚挂起），并强杀防止重启后进程复活
         if (firstRun) {
-            out.suspended.forEach { lock.setPackageSuspended(it, true) }
-            appKiller.forceStop(out.suspended)
+            val allSuspended = out.suspended + snapshot.windowSuspended + snapshot.punishSuspended
+            allSuspended.forEach { lock.setPackageSuspended(it, true) }
+            appKiller.forceStop(allSuspended)
         }
 
-        out.toUnsuspend.forEach { lock.setPackageSuspended(it, false) }
+        // 跨天解挂只解「仅因配额挂起」的：时段外/惩罚中的应用保持挂起
+        (out.toUnsuspend - snapshot.windowSuspended - snapshot.punishSuspended)
+            .forEach { lock.setPackageSuspended(it, false) }
         out.toSuspend.forEach { enforce(it) }
         out.warns.forEach { (pkg, remainingMin) -> warn(pkg, remainingMin) }
         if (out.changed) {
@@ -209,7 +218,12 @@ class TimeGuardService : Service() {
      * 媒体类应用（如 DS audio）被杀后常由粘性服务自动重启续播，只杀不挂堵不住。
      * 时段结束（含临时解锁）自动解挂，配额挂起的除外。
      */
-    private suspend fun handleCurfew(now: Long, interactive: Boolean, quotaSuspended: Set<String>) {
+    private suspend fun handleCurfew(
+        now: Long,
+        interactive: Boolean,
+        quotaSuspended: Set<String>,
+        usage: UsageSnapshot,
+    ) {
         val snap = repo.curfewSnapshot()
         val out = CurfewPolicy.evaluate(
             CurfewInput(now, ZoneId.systemDefault(), snap.enabled, snap.windows, snap.tempUnlockUntil),
@@ -220,7 +234,13 @@ class TimeGuardService : Service() {
             lastCurfewActive = out.curfewActive
         }
         if (!out.curfewActive) {
-            if (snap.suspendedByCurfew.isNotEmpty()) liftCurfewSuspension(snap.suspendedByCurfew, quotaSuspended)
+            if (snap.suspendedByCurfew.isNotEmpty()) {
+                // 时段结束解挂时，配额超额/时段外/惩罚中的应用保持挂起
+                liftCurfewSuspension(
+                    snap.suspendedByCurfew,
+                    quotaSuspended + usage.windowSuspended + usage.punishSuspended,
+                )
+            }
             return
         }
         // 踢回条件放宽到「前台不是本 APP」：不依赖 fg 探测结果，startActivity 被 ROM
@@ -249,14 +269,96 @@ class TimeGuardService : Service() {
         android.util.Log.i(TAG, "curfew 清扫完成，共 ${victims.size} 个包")
     }
 
-    /** 时段结束/临时解锁：解除锁定期挂起（配额超额挂起的保持），并兜底清 hide 残留 */
-    private suspend fun liftCurfewSuspension(suspendedByCurfew: Set<String>, quotaSuspended: Set<String>) {
+    /** 时段结束/临时解锁：解除锁定期挂起（keepSuspended 里的保持），并兜底清 hide 残留 */
+    private suspend fun liftCurfewSuspension(suspendedByCurfew: Set<String>, keepSuspended: Set<String>) {
         withContext(Dispatchers.IO) {
-            lock.setPackagesSuspended(suspendedByCurfew - quotaSuspended, false)
+            lock.setPackagesSuspended(suspendedByCurfew - keepSuspended, false)
             suspendedByCurfew.forEach { lock.ensureUnhidden(it) }
         }
         repo.setCurfewSuspended(emptySet())
         android.util.Log.i(TAG, "curfew 结束，解除 ${suspendedByCurfew.size} 个包的挂起")
+    }
+
+    /**
+     * 权限守卫（堵「设置里关掉使用情况访问」绕过）：权限一丢守护就全线失明——
+     * 计时归零、后台播放与前台探测全空，外表却一切正常。对策是把失明变成惩罚：
+     * 挂起并强杀全部依赖计时的应用（配了额的 + 非白名单第三方），挂醒目常驻通知，
+     * 权限恢复后自动解挂。家长临时退出期间不惩罚。
+     */
+    private suspend fun guardUsageAccess(now: Long, snapshot: UsageSnapshot, quotaSuspended: Set<String>) {
+        val granted = hasUsageStatsAccess(this)
+        if (!granted && !snapshot.guardPaused) {
+            val targets = cachedVictims(now)
+                .filter { it in snapshot.quota || it !in snapshot.whitelist }
+                .toSet()
+            // 先记账再动 OS 状态（同 curfewSweep 的崩溃安全顺序）
+            if (!snapshot.punishSuspended.containsAll(targets)) {
+                repo.setPunishSuspended(snapshot.punishSuspended + targets)
+            }
+            // 挂起幂等每 tick 补；强杀 hide 脉冲较重，按间隔节流（失明期探测不到目标，只能盲杀全量）
+            withContext(Dispatchers.IO) {
+                lock.setPackagesSuspended(targets, true)
+                if (now - lastPunishKill >= PUNISH_KILL_INTERVAL_MS) {
+                    lastPunishKill = now
+                    appKiller.forceStop(targets)
+                }
+            }
+            quotaNotifier.notifyPermissionLost()
+        } else if (granted && snapshot.punishSuspended.isNotEmpty()) {
+            val curfewSuspended = repo.curfewSnapshot().suspendedByCurfew
+            val keep = quotaSuspended + snapshot.windowSuspended + curfewSuspended
+            withContext(Dispatchers.IO) {
+                lock.setPackagesSuspended(snapshot.punishSuspended - keep, false)
+            }
+            repo.setPunishSuspended(emptySet())
+            quotaNotifier.cancelPermissionLost()
+            android.util.Log.i(TAG, "使用情况访问权限恢复，解除惩罚挂起")
+        }
+    }
+
+    /**
+     * 每应用可用时段执行：时段外挂起+强杀+踢回锁定桌面，进入时段自动解挂
+     * （配额超额/惩罚/锁定期挂起的保持）。家长临时退出期间暂停。
+     */
+    private suspend fun enforceSchedule(
+        now: Long,
+        interactive: Boolean,
+        snapshot: UsageSnapshot,
+        quotaSuspended: Set<String>,
+    ) {
+        if (snapshot.guardPaused) return
+        val blocked = AppSchedulePolicy.blocked(
+            now, ZoneId.systemDefault(), snapshot.weekdayWindows, snapshot.weekendWindows,
+        )
+        val newlyBlocked = blocked - snapshot.windowSuspended
+        val newlyFree = snapshot.windowSuspended - blocked
+        if (newlyBlocked.isNotEmpty() || newlyFree.isNotEmpty()) {
+            repo.setWindowSuspended(blocked)
+            val curfewSuspended = repo.curfewSnapshot().suspendedByCurfew
+            // punish 集合必须现读：同 tick 前面的 guardUsageAccess 可能刚清空它，
+            // 用开头的过期 snapshot 会把「惩罚刚解除+时段刚开始」的应用双向互斥成永久挂起
+            val freshPunish = repo.usageSnapshot().punishSuspended
+            val keep = quotaSuspended + freshPunish + curfewSuspended
+            withContext(Dispatchers.IO) {
+                lock.setPackagesSuspended(newlyBlocked, true)
+                appKiller.forceStop(newlyBlocked)
+                lock.setPackagesSuspended(newlyFree - keep, false)
+            }
+            android.util.Log.i(TAG, "时段执行：封锁 $newlyBlocked，恢复 $newlyFree")
+        }
+        // 持续收口：时段外应用仍在跑（挂起杀不掉存量前台服务）→ 节流强杀
+        val offenders = blocked.intersect(fgsRunning + setOfNotNull(currentFg))
+        val due = offenders.filter { now - (lastPoliceKill[it] ?: 0L) >= POLICE_KILL_COOLDOWN_MS }
+        if (due.isNotEmpty()) {
+            due.forEach { lastPoliceKill[it] = now }
+            withContext(Dispatchers.IO) { appKiller.forceStop(due) }
+        }
+        if (interactive && currentFg in blocked) {
+            kickToLauncher()
+            currentFg?.let {
+                Toast.makeText(this, "「${appLabel(this, it)}」现在不在可用时段", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     /**
@@ -359,6 +461,14 @@ class TimeGuardService : Service() {
         private const val BOOT_SWEEP_DELAY_MS = 10_000L
         private const val VICTIMS_CACHE_MS = 60_000L
         private const val POLICE_KILL_COOLDOWN_MS = 30_000L
+        private const val PUNISH_KILL_INTERVAL_MS = 30_000L
+
+        // 承载「使用情况访问」等权限开关的系统入口，孩子打开即踢回（家长临时退出期间放行）
+        private val SETTINGS_PACKAGES = setOf(
+            "com.android.settings",
+            "com.iqoo.secure",
+            "com.vivo.permissionmanager",
+        )
 
         // 开机后 10 分钟内启动的服务视为「刚开机」（旧手机启动慢，窗口放宽）
         private const val FRESH_BOOT_WINDOW_MS = 10 * 60_000L

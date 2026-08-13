@@ -59,6 +59,10 @@ class MainActivity : ComponentActivity() {
             val usageUsed by repo.usageUsed.collectAsState(initial = emptyMap())
             val quotaSuspended by repo.quotaSuspended.collectAsState(initial = emptySet())
             val curfewSuspendedPkgs by repo.curfewSuspended.collectAsState(initial = emptySet())
+            val appWindowsWeekday by repo.appWindowsWeekday.collectAsState(initial = emptyMap())
+            val appWindowsWeekend by repo.appWindowsWeekend.collectAsState(initial = emptyMap())
+            val windowSuspendedPkgs by repo.windowSuspended.collectAsState(initial = emptySet())
+            val punishSuspendedPkgs by repo.punishSuspended.collectAsState(initial = emptySet())
             val curfewEnabled by repo.curfewEnabled.collectAsState(initial = false)
             val curfewWindows by repo.curfewWindows.collectAsState(initial = emptyList())
             val curfewActive by repo.curfewActive.collectAsState(initial = false)
@@ -110,7 +114,8 @@ class MainActivity : ComponentActivity() {
                 Screen.LAUNCHER -> LauncherFlow(
                     allApps = allApps,
                     whitelist = whitelist,
-                    quotaSuspended = quotaSuspended,
+                    // 桌面置灰含时段外/惩罚挂起的应用
+                    quotaSuspended = quotaSuspended + windowSuspendedPkgs + punishSuspendedPkgs,
                     // 门控 enabled/windows：家长刚关开关或删空时段时不等服务下一 tick 就放行
                     curfewLocked = curfewActive && curfewEnabled && curfewWindows.isNotEmpty(),
                     curfewWindows = curfewWindows,
@@ -129,8 +134,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onRelease = {
                         lockPaused.value = true
-                        // 配额挂起 + 锁定期挂起都要解掉，hide 残留也要清——释放 Device Owner 后就没人能救了
-                        (quotaSuspended + curfewSuspendedPkgs).forEach { lock.setPackageSuspended(it, false) }
+                        // 全部挂起来源（配额/锁定期/时段/惩罚）都要解掉，hide 残留也要清——释放 Device Owner 后就没人能救了
+                        (quotaSuspended + curfewSuspendedPkgs + windowSuspendedPkgs + punishSuspendedPkgs)
+                            .forEach { lock.setPackageSuspended(it, false) }
                         curfewSuspendedPkgs.forEach { lock.ensureUnhidden(it) }
                         lock.temporaryExit(this@MainActivity)
                         lock.releaseDeviceOwner()
@@ -153,10 +159,17 @@ class MainActivity : ComponentActivity() {
                     onOpenWhitelist = { screen = Screen.WHITELIST },
                     usageAccessGranted = com.lockphone.time.hasUsageStatsAccess(this@MainActivity),
                     onOpenUsageAccess = {
-                        startActivity(
-                            Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS)
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
+                        scope.launch {
+                            // 先暂停守护（防「封锁系统设置」策略踢回）并退出 lock task
+                            // （lock task 内 startActivity 非白名单包会被系统直接拦下）；onResume 自动复位
+                            repo.setGuardPaused(true)
+                            lockPaused.value = true
+                            runCatching { this@MainActivity.stopLockTask() }
+                            startActivity(
+                                Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }
                     },
                 )
                 Screen.WHITELIST -> WhitelistScreen(
@@ -167,9 +180,10 @@ class MainActivity : ComponentActivity() {
                             val next = if (checked) whitelist + pkg else whitelist - pkg
                             repo.setWhitelist(next)
                             lock.applyPolicies(next)
-                            // 取消白名单后无法再管理其限时，若正挂起则解挂避免永久挂死
+                            // 取消白名单后无法再管理其限时/时段，若正挂起则解挂避免永久挂死
                             if (!checked) {
                                 repo.clearQuotaSuspended(pkg)
+                                repo.clearWindowSuspended(pkg)
                                 lock.setPackageSuspended(pkg, false)
                             }
                         }
@@ -188,6 +202,16 @@ class MainActivity : ComponentActivity() {
                     onAddBonus = { pkg, seconds ->
                         scope.launch {
                             repo.addBonus(pkg, seconds)
+                            lock.setPackageSuspended(pkg, false)
+                        }
+                    },
+                    appWindowsWeekday = appWindowsWeekday,
+                    appWindowsWeekend = appWindowsWeekend,
+                    onSetWindows = { pkg, weekend, windows ->
+                        scope.launch {
+                            repo.setAppWindows(pkg, weekend, windows)
+                            // 时段变更后作废旧的挂起决策，交回下一 tick 重新判定
+                            repo.clearWindowSuspended(pkg)
                             lock.setPackageSuspended(pkg, false)
                         }
                     },
