@@ -84,9 +84,48 @@ class ForegroundTrackerTest {
     }
 
     @Test
-    fun `事件缺失导致集合膨胀时退回单值`() {
+    fun `事件缺失导致包数膨胀时只丢最旧的包`() {
         repeat(ForegroundTracker.MAX_VISIBLE + 1) { resume("com.p$it") }
-        assertEquals(setOf("com.p${ForegroundTracker.MAX_VISIBLE}"), tracker.visiblePackages)
+        // 整体 clear 会把分屏另一侧永久忘掉（它不会再发 RESUMED），只淘汰最旧的那个
+        assertEquals(
+            (1..ForegroundTracker.MAX_VISIBLE).mapTo(mutableSetOf()) { "com.p$it" },
+            tracker.visiblePackages,
+        )
+    }
+
+    @Test
+    fun `同包多 Activity 不占溢出配额`() {
+        // 阈值数不同包数而非 pkg-class 条目数：同包内跳转产生的多条记录不该挤掉别的包
+        repeat(ForegroundTracker.MAX_VISIBLE * 2) { resume("com.a", "Screen$it") }
+        resume("com.b")
+        assertEquals(setOf("com.a", "com.b"), tracker.visiblePackages)
+    }
+
+    @Test
+    fun `className 为空的条目不挤占槽位`() {
+        repeat(ForegroundTracker.MAX_VISIBLE) { resume("com.p$it", "") }
+        assertEquals(
+            (0 until ForegroundTracker.MAX_VISIBLE).mapTo(mutableSetOf()) { "com.p$it" },
+            tracker.visiblePackages,
+        )
+    }
+
+    @Test
+    fun `本 APP 不占用可见集合的溢出配额`() {
+        // 分屏 A+B + 小窗 C + self 共 4 个 key，self 若计一格就会在下一个 RESUMED 时误溢出
+        resume(SELF)
+        repeat(ForegroundTracker.MAX_VISIBLE) { resume("com.p$it") }
+        assertEquals(
+            (0 until ForegroundTracker.MAX_VISIBLE).mapTo(mutableSetOf()) { "com.p$it" } + SELF,
+            tracker.visiblePackages,
+        )
+    }
+
+    @Test
+    fun `溢出后可见集合绝不为空`() {
+        repeat(ForegroundTracker.MAX_VISIBLE * 3) { resume("com.p$it") }
+        // 塌缩后若只剩自身，visiblePkgs 会变空 → 计时/踢回/police 全部失明
+        assertEquals(ForegroundTracker.MAX_VISIBLE, tracker.visiblePackages.size)
     }
 
     @Test
@@ -116,9 +155,11 @@ class ForegroundTrackerTest {
     }
 
     @Test
-    fun `可见集合膨胀清空不影响最近列表`() {
-        repeat(ForegroundTracker.MAX_VISIBLE + 1) { resume("com.p$it") }
-        // resumed 溢出退回单值，但息屏归因依赖的最近列表是独立状态，仍保留最近 3 个
+    fun `可见集合溢出不影响最近列表`() {
+        val count = ForegroundTracker.MAX_VISIBLE + 1
+        repeat(count) { resume("com.p$it") }
+        // 全部离开前台后 resumed 清空，剩下的候选只能来自独立维护的最近列表
+        repeat(count) { pause("com.p$it"); stop("com.p$it") }
         assertEquals(
             setOf("com.p2", "com.p3", "com.p4"),
             tracker.backgroundCandidates,

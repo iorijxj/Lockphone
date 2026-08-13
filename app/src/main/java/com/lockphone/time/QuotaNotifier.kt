@@ -14,12 +14,20 @@ fun appLabel(context: Context, pkg: String): String =
     }.getOrDefault(pkg)
 
 /**
- * 受限 APP 醒目限额通知：激活时展示「限时 X 分钟，还剩 Y 分钟」，剩余 ≤5 分钟逐档预警。
- * IMPORTANCE_HIGH 渠道保证 heads-up 弹出；同包名固定 tag+id 覆盖更新，不堆叠。
- * 通知不可用（权限未授予/被家长手动关闭）时降级为 Toast，保证提醒不静默丢失。
+ * 受限 APP 醒目限额提醒：激活时展示「限时 X 分钟，还剩 Y 分钟」，剩余 ≤5 分钟逐档预警。
+ *
+ * **锁定态下通知栏被系统整个禁掉**（lock task 没开 `LOCK_TASK_FEATURE_NOTIFICATIONS`，
+ * 开了就能长按通知进应用信息页强停应用），连 heads-up 都不弹，而 `areNotificationsEnabled()`
+ * 仍返回 true——抑制发生在 lock task / StatusBar 层，不是通知权限层。所以原来「通知不可用时
+ * 才降级 Toast」的分支永远不触发，v15 这一整套提醒实际上谁都没看到过。
+ *
+ * 现在改成：Toast 无条件发（锁定态下唯一必然可见的即时提示），通知照旧发一份——家长临时
+ * 退出、或将来解除锁定时它是可见的，且能留在通知历史里。权限丢失那条改用常驻悬浮告警条
+ * （[AlertBanner]），Toast 每 5 秒弹一次没法用。
  */
 class QuotaNotifier(private val context: Context) {
     private val mgr = context.getSystemService(NotificationManager::class.java)
+    private val banner = com.lockphone.ui.AlertBanner(context)
 
     init {
         mgr.createNotificationChannel(
@@ -37,12 +45,10 @@ class QuotaNotifier(private val context: Context) {
         show(pkg, "「${appLabel(context, pkg)}」只剩 $remainingMinutes 分钟了", "时间到会自动锁定，请尽快收尾")
     }
 
-    /** 惩罚模式常驻通知：使用情况访问权限被关期间挂在通知栏，恢复授权后取消 */
+    /** 惩罚模式常驻告警：使用情况访问权限被关期间常显，恢复授权后取消 */
     fun notifyPermissionLost() {
-        if (!mgr.areNotificationsEnabled()) {
-            Toast.makeText(context, "使用情况访问权限被关闭，受限应用已全部锁定", Toast.LENGTH_LONG).show()
-            return
-        }
+        banner.show("⚠ 使用情况访问权限被关闭，受限应用已全部锁定，重新授权后自动恢复")
+        if (!mgr.areNotificationsEnabled()) return
         val notif = Notification.Builder(context, CHANNEL_ID)
             .setContentTitle("使用情况访问权限被关闭")
             .setContentText("受限应用已全部锁定，重新授权后自动恢复")
@@ -55,14 +61,14 @@ class QuotaNotifier(private val context: Context) {
     }
 
     fun cancelPermissionLost() {
+        banner.show(null)
         mgr.cancel(PERMISSION_TAG, NOTIF_ID)
     }
 
     private fun show(pkg: String, title: String, text: String) {
-        if (!mgr.areNotificationsEnabled()) {
-            Toast.makeText(context, "$title，$text", Toast.LENGTH_LONG).show()
-            return
-        }
+        // Toast 无条件发：锁定态下通知栏被禁，这是唯一必然可见的路径（见类注释）
+        Toast.makeText(context, "$title，$text", Toast.LENGTH_LONG).show()
+        if (!mgr.areNotificationsEnabled()) return
         val notif = Notification.Builder(context, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(text)

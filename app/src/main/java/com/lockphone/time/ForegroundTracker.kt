@@ -11,7 +11,8 @@ package com.lockphone.time
  * 否则死包永久驻留 → 每 tick 误判为可见 → 无限踢回 + 凭空扣配额。
  */
 class ForegroundTracker(private val selfPackage: String) {
-    private val resumed = mutableSetOf<String>()
+    // 有序：溢出时要能丢掉最旧的条目
+    private val resumed = LinkedHashSet<String>()
     private var lastResumedPkg: String? = null
     // 最近前台过的包（新的在后），息屏后台播放的候选来源
     private val recentPkgs = LinkedHashSet<String>()
@@ -31,16 +32,33 @@ class ForegroundTracker(private val selfPackage: String) {
                     recentPkgs += pkg
                     while (recentPkgs.size > MAX_RECENT) recentPkgs.remove(recentPkgs.first())
                 }
-                // 事件缺失（ROM 丢事件/被杀不发结束事件）会让集合只增不减，
-                // 超过分屏加小窗能容纳的数量即视为脏数据，退回单值语义
-                if (resumed.size > MAX_VISIBLE) {
-                    resumed.clear()
-                    resumed += key
-                }
+                trimOverflow()
             }
             PAUSED, STOPPED, DESTROYED -> resumed -= key
         }
     }
+
+    /**
+     * 事件缺失（ROM 丢事件/被杀不发结束事件）会让集合只增不减，超过分屏加小窗能容纳的
+     * 数量即视为脏数据。三个判定细节都踩过坑：
+     *
+     * 1. 阈值数**不同包数**而非 `pkg/class` 条目数：同包内 A1→A2 跳转、`className` 为空时的
+     *    `"pkg/"` 条目都会白占槽位，按条目数数会让分屏两应用 + 一侧跳转就误判溢出。
+     * 2. **自身不计数**：`MainActivity` 是持久 HOME 又被踢回频繁拉起，占一格会让
+     *    「分屏 A+B + 小窗 C + self」正好卡在阈值上，再来一个 RESUMED 即溢出。
+     * 3. 溢出时丢**最旧条目**而不是整体 clear：clear 只留最新一条，分屏另一侧会被永久忘掉
+     *    （它停在屏幕上不动，不会再发 RESUMED），v16 修的「分屏不计时」原样静默复现；
+     *    若塌缩后保留的恰好是自身，可见集合直接变空，计时/踢回/police 一起失明。
+     */
+    private fun trimOverflow() {
+        while (resumed.size > 1 && visibleThirdPartyCount() > MAX_VISIBLE) {
+            resumed.remove(resumed.first())
+        }
+    }
+
+    private fun visibleThirdPartyCount(): Int =
+        resumed.mapTo(mutableSetOf()) { it.substringBefore('/') }
+            .count { it != selfPackage }
 
     /**
      * 息屏通知：只清回退值。息屏时栈顶应用会真的收到 PAUSED/STOPPED，可见集合随之变空并回退到

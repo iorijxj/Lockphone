@@ -1,5 +1,6 @@
 package com.lockphone.time
 
+import android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
 import android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_GONE
 import android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
 import android.app.Notification
@@ -52,7 +53,6 @@ class TimeGuardService : Service() {
     private lateinit var audit: com.lockphone.audit.AuditLog
     private lateinit var reportDispatcher: com.lockphone.mail.ReportDispatcher
     private var consecutiveTickErrors = 0
-    private var lastDispatchAt = 0L
     private var dispatchJob: kotlinx.coroutines.Job? = null
 
     // 前台包名跨 tick 记忆：仅在收到新的 RESUMED 事件时更新，空窗期保持不变，
@@ -62,19 +62,29 @@ class TimeGuardService : Service() {
     private val fgsRunning = mutableSetOf<String>()
     private var lastQueryTime = 0L
     private var lastCurfewActive: Boolean? = null
-    private var lastNotifiedPkg: String? = null
-    private var lastKillSweep = 0L
-    private var serviceStartMs = 0L
+    private var lastNotifiedPkgs: Set<String> = emptySet()
+    // 以下全部是「间隔/冷却」量，一律用 SystemClock.elapsedRealtime()（开机以来单调递增）
+    // 而不是墙钟：墙钟被回拨后 `now - lastX` 恒为负，curfew 清扫、police、惩罚、超时回收、
+    // 缓存刷新会一起永久不到期，整套管控静默停摆。开机计时不受任何时钟调整影响。
+    //
+    // 初值必须是 [NEVER] 而不是 0：elapsedRealtime 在开机时就是个小数（BOOT_COMPLETED 时
+    // 通常才几十秒），拿 0 当「从未执行」会让 `elapsed - 0` 小于间隔阈值，于是开机后头几分钟
+    // 全部节流项都判定为「还没到期」——victims 缓存不填充（police/清扫/惩罚全部拿到空集合）、
+    // police 逐包冷却未过期（强杀不动手），恰好废掉开机抢跑窗口这道最要紧的防线。
+    private var lastKillSweep = NEVER
+    private var lastAlarmRearm = NEVER
+    private var lastImeCheck = NEVER
+    private var lastPunishKill = NEVER
+    private var victimsCachedAt = NEVER
+    private var launchableCachedAt = NEVER
+    private var lastDispatchAt = NEVER
+    private var serviceStartElapsed = 0L
     private var bootSweepDone = false
     // 可杀第三方包缓存（枚举安装包较重，不宜每 tick 两次 PM 全量查询）
     private var cachedVictims: Set<String> = emptySet()
-    private var victimsCachedAt = 0L
     private var cachedLaunchable: Set<String> = emptySet()
-    private var launchableCachedAt = 0L
     // 持续策略逐包杀冷却：杀不死（ROM 拒绝/事件残留）时避免每 tick 打 hide 脉冲
     private val lastPoliceKill = mutableMapOf<String, Long>()
-    // 惩罚模式全量盲杀节流
-    private var lastPunishKill = 0L
     // 踢回逐包冷却
     private val lastKickAt = mutableMapOf<String, Long>()
     // 亮屏即时唤醒信号：息屏慢 tick 期间点亮屏幕立刻恢复快 tick
@@ -115,11 +125,13 @@ class TimeGuardService : Service() {
         floatingHome = com.lockphone.ui.FloatingHomeButton(this)
         audit = com.lockphone.audit.AuditLog(applicationContext)
         reportDispatcher = com.lockphone.mail.ReportDispatcher(applicationContext, repo, audit)
-        serviceStartMs = System.currentTimeMillis()
+        serviceStartElapsed = android.os.SystemClock.elapsedRealtime()
         // 回放起点不早于本次开机时刻：重启后进程全死，重启前的 RESUMED/FGS 事件是脏状态，
-        // 混入会把早已不在跑的包留在 fgsRunning，给持续策略制造永久误杀目标
-        val bootTimeMs = serviceStartMs - android.os.SystemClock.elapsedRealtime()
-        lastQueryTime = maxOf(serviceStartMs - INITIAL_LOOKBACK_MS, bootTimeMs)
+        // 混入会把早已不在跑的包留在 fgsRunning，给持续策略制造永久误杀目标。
+        // 这里必须用墙钟：queryEvents 的入参是墙钟时间轴
+        val nowMs = System.currentTimeMillis()
+        val bootTimeMs = nowMs - serviceStartElapsed
+        lastQueryTime = maxOf(nowMs - INITIAL_LOOKBACK_MS, bootTimeMs)
         startForeground(NOTIF_ID, buildNotification())
         com.lockphone.boot.GuardAlarm.schedule(this)
         registerReceiver(
@@ -186,11 +198,17 @@ class TimeGuardService : Service() {
         // 若冷却继续生效，孩子秒重开就能稳定白拿一轮 15 秒。顺带收敛这张 map
         lastKickAt.keys.retainAll(visiblePkgs)
         val interactive = power.isInteractive
-        val fg = if (!interactive) null else visiblePkgs.firstOrNull()
+        // 集合而非 firstOrNull：firstOrNull 取的是**最早插入**的包，分屏「不限时应用 + 限时应用」
+        // 时通知恒发给不限时那个，真正该提醒的限时应用永远拿不到；且顺序会因重新 RESUMED 跳变，
+        // 让单值去重失效、通知反复重弹
+        val foreground = if (!interactive) emptySet() else visiblePkgs
+        // now = 墙钟，只用于日期/时段判定与审计时间戳；elapsed = 开机以来单调时钟，
+        // 全部间隔与冷却判定都走它（见字段区注释）
         val now = System.currentTimeMillis()
+        val elapsed = android.os.SystemClock.elapsedRealtime()
         // 回收要在读快照之前完成，否则本 tick 后续判定仍拿着 guardPaused=true 的旧快照，
         // 「已恢复锁定」却整轮不执行任何管控
-        val snapshot = recoverIfPauseExpired(repo.usageSnapshot(), now)
+        val snapshot = recoverIfPauseExpired(repo.usageSnapshot(), now, elapsed)
 
         val out = TimeAccountant.tick(
             TickInput(
@@ -207,18 +225,20 @@ class TimeGuardService : Service() {
         )
 
         // 用 tick 计算后的配额挂起集（含本轮刚超额的）做 curfew 解挂排除，避免时序上误解挂
-        handleCurfew(now, interactive, out.suspended, snapshot)
-        police(now, interactive, snapshot)
-        guardUsageAccess(now, snapshot, out.suspended)
-        enforceSchedule(now, interactive, snapshot, out.suspended)
-        if (interactive && !snapshot.guardPaused) kickIntruders(now, snapshot)
+        handleCurfew(now, elapsed, interactive, out.suspended, snapshot)
+        police(now, elapsed, interactive, snapshot)
+        guardUsageAccess(now, elapsed, snapshot, out.suspended)
+        enforceSchedule(now, elapsed, interactive, snapshot, out.suspended)
+        if (interactive && !snapshot.guardPaused) kickIntruders(now, elapsed, snapshot)
         // 锁定掉线自愈：lock task 掉线后「看起来锁着实际没锁」——通知栏、任意应用启动全放开，
         // 且没有任何迹象。每 tick 检查这个全局不变量，成本极低
         if (!snapshot.guardPaused && lock.isDeviceOwner && lock.isLockTaskInactive) {
             kickToLauncher()
             audit.record(com.lockphone.audit.AuditType.LOCKTASK_LOST, "", now)
         }
-        dispatchReportsIfDue(now)
+        verifyInputMethodPolicyIfDue(now, elapsed, snapshot)
+        dispatchReportsIfDue(now, elapsed)
+        rearmHeartbeatIfDue(elapsed)
 
         // 重启兜底：首轮重新套用仍处挂起态的应用（含时段/惩罚挂起），并强杀防止重启后进程复活
         if (firstRun) {
@@ -236,18 +256,18 @@ class TimeGuardService : Service() {
             repo.applyUsage(out.date, out.usedSeconds, out.bonusSeconds, out.suspended)
         }
 
-        notifyIfNewlyActivated(fg, snapshot, out)
-        lastNotifiedPkg = fg
+        notifyIfNewlyActivated(foreground, snapshot, out)
+        lastNotifiedPkgs = foreground
 
         // 悬浮返回键：孩子在别的应用里时提供回锁定桌面的入口（HOME 键被 ROM 吞，见 FloatingHomeButton）；
         // 家长临时退出期间不显示，避免挡住家长操作
-        floatingHome.setVisible(fg != null && !snapshot.guardPaused)
+        floatingHome.setVisible(foreground.isNotEmpty() && !snapshot.guardPaused)
 
         // 开机空窗兜底第二步：启动约 10 秒后（锁定桌面已接管、抢开的应用已退到后台）
         // 强力清杀一轮，把开机空窗期预加载的应用（含带播放服务的）全部杀死
         // 刚开机（含白名单在内全杀，连前台一起，堵开机抢开的一切应用）；
         // 服务白天被系统重建时才豁免前台——孩子可能正当使用白名单应用，避免误杀
-        if (!bootSweepDone && now - serviceStartMs >= BOOT_SWEEP_DELAY_MS) {
+        if (!bootSweepDone && elapsed - serviceStartElapsed >= BOOT_SWEEP_DELAY_MS) {
             killAllBackground(strongKillFg = isFreshBoot)
             bootSweepDone = true
         }
@@ -260,30 +280,53 @@ class TimeGuardService : Service() {
      * 判据用「有桌面图标或是桌面」而非包名清单：既覆盖全部系统应用，又天然排除来电界面、
      * 权限弹窗这类无图标的系统组件，不会误踢。
      */
-    private suspend fun kickIntruders(now: Long, snapshot: UsageSnapshot) {
+    private suspend fun kickIntruders(now: Long, elapsed: Long, snapshot: UsageSnapshot) {
         val intruders = visiblePkgs.filter {
-            it !in snapshot.whitelist && it !in ALWAYS_ALLOWED && it in cachedLaunchable(now)
+            it !in snapshot.whitelist && it !in ALWAYS_ALLOWED && it in cachedLaunchable(elapsed)
         }
+        if (intruders.isEmpty()) return
+        // 默认输入法整包被豁免出查杀范围（杀了就没法打字），所以 police、curfew 清扫、
+        // 惩罚盲杀都碰不到它——踢回是唯一还能起作用的手段，不能再给它 15 秒的白拿窗口。
+        // 真机核实千问输入法本体是带 UC/夸克内核的完整联网 App 且有独立 LAUNCHER 图标，
+        // 它跑到前台等于一个不受任何限制的浏览器在前台，必须让家长当场知道。
+        val exempt = appKiller.defaultImePackage()
+        val (exemptIntruders, others) = intruders.partition { it == exempt }
         // 逐包冷却：系统应用踢回后不会消失（只是回到后台），无冷却会每 tick 打一次
         // startActivity；冷却也给「白名单应用跳到选择器再返回」留出缓冲
-        val due = intruders.filter { now - (lastKickAt[it] ?: 0L) >= KICK_COOLDOWN_MS }
+        val othersDue = others.filter { elapsed - (lastKickAt[it] ?: NEVER) >= KICK_COOLDOWN_MS }
+        val due = exemptIntruders + othersDue
         if (due.isEmpty()) return
-        due.forEach { lastKickAt[it] = now }
+        due.forEach { lastKickAt[it] = elapsed }
         kickToLauncher()
-        audit.record(
-            com.lockphone.audit.AuditType.SETTINGS_BLOCKED,
-            due.joinToString { appLabel(this, it) },
-            now,
-        )
+        if (exemptIntruders.isNotEmpty()) {
+            audit.record(
+                com.lockphone.audit.AuditType.EXEMPT_APP_FOREGROUND,
+                exemptIntruders.joinToString { appLabel(this, it) },
+                now,
+            )
+        }
+        if (othersDue.isNotEmpty()) {
+            audit.record(
+                com.lockphone.audit.AuditType.SETTINGS_BLOCKED,
+                othersDue.joinToString { appLabel(this, it) },
+                now,
+            )
+        }
     }
 
     /**
      * 临时退出自动回收：家长退出后忘记回来，锁定会无限期失效（police/惩罚/时段全停、
      * 桌面落回系统桌面）。超时则重建全套锁定并夺回桌面，返回回收后的新快照。
      */
-    private suspend fun recoverIfPauseExpired(snapshot: UsageSnapshot, now: Long): UsageSnapshot {
+    private suspend fun recoverIfPauseExpired(
+        snapshot: UsageSnapshot,
+        now: Long,
+        elapsed: Long,
+    ): UsageSnapshot {
+        // guardPausedAt 存的是 elapsedRealtime：它只需在同一次开机内有意义（fresh boot 会
+        // 无条件把 guardPaused 复位），换来的是墙钟回拨时超时回收依然会触发
         val expired = snapshot.guardPaused && snapshot.guardPausedAt > 0 &&
-            now - snapshot.guardPausedAt >= GUARD_PAUSE_TIMEOUT_MS
+            elapsed - snapshot.guardPausedAt >= GUARD_PAUSE_TIMEOUT_MS
         if (!expired) return snapshot
         repo.setGuardPaused(false)
         lock.applyPolicies(snapshot.whitelist)
@@ -298,14 +341,62 @@ class TimeGuardService : Service() {
      * 卡住近一分钟——恰好是重启抢跑窗口。这里 fire-and-forget 到 IO，并用 job 存活状态
      * 防止上一轮还没发完就重入。
      */
-    private fun dispatchReportsIfDue(now: Long) {
-        if (now - lastDispatchAt < DISPATCH_INTERVAL_MS) return
+    private fun dispatchReportsIfDue(now: Long, elapsed: Long) {
+        if (elapsed - lastDispatchAt < DISPATCH_INTERVAL_MS) return
         if (dispatchJob?.isActive == true) return
-        lastDispatchAt = now
+        lastDispatchAt = elapsed
+        // now 仍是墙钟：每日汇总的「到点了吗」判定与邮件里的时间戳都必须按真实日期算
         dispatchJob = scope.launch(Dispatchers.IO) {
             runCatching { reportDispatcher.dispatch(now, ZoneId.systemDefault()) }
                 .onFailure { android.util.Log.w(TAG, "邮件调度异常", it) }
         }
+    }
+
+    /**
+     * 幂等重排心跳闹钟。闹钟链是「收到广播 → 重排下一发」的自递归结构，此外只有服务
+     * `onCreate` 排过一次——链条只要断一次（排定抛异常、ROM 拦掉一次广播、PendingIntent
+     * 被系统清理），就再没有任何东西会重排它，而它存在的目的恰恰是「服务被冻结时拉活」，
+     * 唯一的恢复路径（服务重建）正好是它自己负责防的场景。实际只有重启能修，且毫无迹象。
+     *
+     * 用 elapsedRealtime 判间隔：墙钟回拨会让这个节流永久不到期。
+     */
+    /**
+     * 复核输入法准入策略是否真的生效。`setPermittedInputMethods` 返回 false 时 AOSP 直接
+     * 不做任何改动（已启用的 IME 不在清单且非系统 IME），这是**静默的整体失效**——清单里
+     * 包名写错一个字母，搜狗键盘里的小游戏和内置浏览器就全开了，而本机 ROM 丢弃第三方
+     * 日志，原来那条 `Log.w` 从来没人读到过。所以要走审计 + 邮件告警。
+     *
+     * 顺带报出「清单里的包压根没装」——那是包名写错最常见的表现。
+     */
+    private suspend fun verifyInputMethodPolicyIfDue(
+        now: Long,
+        elapsed: Long,
+        snapshot: UsageSnapshot,
+    ) {
+        if (snapshot.guardPaused || !lock.isDeviceOwner) return
+        if (elapsed - lastImeCheck < IME_CHECK_INTERVAL_MS) return
+        lastImeCheck = elapsed
+        val (ok, missing) = withContext(Dispatchers.IO) {
+            // 顺带把麦克风封锁也补一遍：这是「装了新输入法」的唯一收口点。MainActivity 那次
+            // 只在 Activity 创建时跑，装新输入法后不会自动重跑，新输入法的录音权限会漏封
+            lock.ensureInputMethodPolicies()
+            lock.setInputMethodsRestricted(true) to lock.missingPermittedInputMethods()
+        }
+        if (ok && missing.isEmpty()) return
+        val detail = buildString {
+            if (!ok) append("策略被系统拒绝")
+            if (missing.isNotEmpty()) {
+                if (isNotEmpty()) append("；")
+                append("清单内未安装: ${missing.joinToString()}")
+            }
+        }
+        audit.record(com.lockphone.audit.AuditType.INPUT_METHOD_POLICY_FAILED, detail, now)
+    }
+
+    private fun rearmHeartbeatIfDue(elapsed: Long) {
+        if (elapsed - lastAlarmRearm < com.lockphone.boot.GuardAlarm.INTERVAL_MS) return
+        lastAlarmRearm = elapsed
+        com.lockphone.boot.GuardAlarm.schedule(this)
     }
 
     private fun refreshForeground() {
@@ -386,10 +477,43 @@ class TimeGuardService : Service() {
      * 息屏归因用「最近前台候选 ∩ 有前台服务在跑」精确锁定放歌的那个包——只用并集会把可见集合 +
      * 最近 3 个包一起计时，息屏放一首歌同时扣掉 4 个应用的配额（minSdk 29 保证有 FGS 事件可交）。
      */
-    private fun activePkgs(interactive: Boolean): Set<String> {
-        if (interactive) return visiblePkgs
+    private suspend fun activePkgs(interactive: Boolean): Set<String> {
+        if (interactive) return visiblePkgs + stillOnScreen()
         if (!audio.isMusicActive) return emptySet()
         return (tracker.backgroundCandidates - packageName).intersect(fgsRunning)
+    }
+
+    /**
+     * 事件说「已离开前台」但进程状态说「还在屏幕上」的包。补上这一类，亮屏计时才是对称的：
+     * [reconcileVisible] 只用真实进程状态**剔除**幻影包，从不往回补，于是任何「画面还在、
+     * 却收到了 PAUSED」的形态都能白拿时间——
+     * - **画中画**：进 PiP 的 Activity 会走 `onPause`（发 ACTIVITY_PAUSED），视频照播；
+     * - **分屏 / 小窗次焦侧**：Android 10 默认只有获焦 Activity 处于 RESUMED，另一侧是 PAUSED。
+     *   孩子分屏摆「不限时应用 + 限时应用」、焦点留在不限时那侧，限时应用整屏可见但一秒不扣。
+     *
+     * **必须排除 `IMPORTANCE_FOREGROUND_SERVICE`(125)**，尽管它数值上小于 VISIBLE(200)：
+     * `getPackageImportance` 返回整个包里最活跃进程的值，纯后台但挂着前台服务的应用就是 125。
+     * 不排除的话，微信这类常驻 FGS 应用只要进过 `recentPkgs`，孩子在用别的应用时它也会被
+     * 每 tick 扣配额——正是这份文档反复警告的「幻影扣配额」，而且是最容易逼家长关掉管控的那种。
+     * 上界仍与 [reconcileVisible] 对齐（`<= IMPORTANCE_VISIBLE`），两边判据互补不抖动。
+     *
+     * 残留缺口（已知、可接受）：分屏次焦侧的应用如果自己也在跑前台服务，包重要度会被 125
+     * 压过 200，这里认不出来，那段时间漏计时。息屏放歌走的是另一条路（`activePkgs` 的
+     * `backgroundCandidates ∩ fgsRunning`），不受影响。
+     *
+     * 候选只取 `recentPkgs`（最多 3 个），不做全量扫描——每 tick 最多 3 次 binder。
+     */
+    private suspend fun stillOnScreen(): Set<String> {
+        val candidates = tracker.backgroundCandidates - packageName - visiblePkgs
+        if (candidates.isEmpty()) return emptySet()
+        // importanceOrNull 而非 importance：读不到进程状态时必须当「不在屏幕上」，
+        // 否则最近用过的 3 个包会被无条件当成一直可见、每 tick 全部扣时间（见 AppKiller 注释）
+        return withContext(Dispatchers.IO) {
+            candidates.filterTo(mutableSetOf()) {
+                val imp = appKiller.importanceOrNull(it) ?: return@filterTo false
+                imp <= IMPORTANCE_VISIBLE && imp != IMPORTANCE_FOREGROUND_SERVICE
+            }
+        }
     }
 
     private suspend fun enforce(pkg: String) {
@@ -415,6 +539,7 @@ class TimeGuardService : Service() {
      */
     private suspend fun handleCurfew(
         now: Long,
+        elapsed: Long,
         interactive: Boolean,
         quotaSuspended: Set<String>,
         usage: UsageSnapshot,
@@ -438,20 +563,26 @@ class TimeGuardService : Service() {
             }
             return
         }
+        // 家长临时退出期间不执行（与 police / enforceSchedule / kickIntruders 对齐）。
+        // 漏这一条会让 curfew 时段内的临时退出在 5 秒内被自己撤销：踢回把 MainActivity
+        // 拉到前台 → onResume 无条件 setGuardPaused(false) → 重新 enterLockTask，
+        // 家长刚退出就被弹回来，装机流程（要求先临时退出）在 22:30 之后直接跑不通。
+        // 状态写回留在这行之前，否则 UI 的锁定页判定会用过期值。
+        if (usage.guardPaused) return
         // 踢回条件放宽到「前台不是本 APP」：不依赖 fg 探测结果，startActivity 被 ROM
         // 拦截时也会每 tick 重试；真正的兜底是下面清扫把前台应用直接杀掉、跌回锁定桌面
         if (interactive && visiblePkgs.isNotEmpty()) kickToLauncher()
-        if (KillPlanner.sweepDue(now, lastKillSweep, snap.killIntervalSec)) {
-            curfewSweep(now, snap.suspendedByCurfew)
-            lastKillSweep = now
+        if (KillPlanner.sweepDue(elapsed, lastKillSweep, snap.killIntervalSec)) {
+            curfewSweep(now, elapsed, snap.suspendedByCurfew)
+            lastKillSweep = elapsed
         }
     }
 
     /** 锁定期清扫：先批量挂起全部第三方（防重开/防复活），再无条件逐包强杀。
      *  v8 按 fgsRunning 探测结果杀，探测漏一个（事件缺失、hide 被拒后还被移出集合）
      *  该包整个锁定期都杀不掉——DS audio 锁定期继续播放的根因。 */
-    private suspend fun curfewSweep(now: Long, alreadySuspended: Set<String>) {
-        val victims = cachedVictims(now)
+    private suspend fun curfewSweep(now: Long, elapsed: Long, alreadySuspended: Set<String>) {
+        val victims = cachedVictims(elapsed)
         // 先记账再动 OS 状态：中途进程被杀也不会出现「已挂起但没记录」漏解挂的包
         if (!alreadySuspended.containsAll(victims)) {
             repo.setCurfewSuspended(alreadySuspended + victims)
@@ -481,10 +612,15 @@ class TimeGuardService : Service() {
      * 挂起并强杀全部依赖计时的应用（配了额的 + 非白名单第三方），挂醒目常驻通知，
      * 权限恢复后自动解挂。家长临时退出期间不惩罚。
      */
-    private suspend fun guardUsageAccess(now: Long, snapshot: UsageSnapshot, quotaSuspended: Set<String>) {
+    private suspend fun guardUsageAccess(
+        now: Long,
+        elapsed: Long,
+        snapshot: UsageSnapshot,
+        quotaSuspended: Set<String>,
+    ) {
         val granted = hasUsageStatsAccess(this)
         if (!granted && !snapshot.guardPaused) {
-            val targets = cachedVictims(now)
+            val targets = cachedVictims(elapsed)
                 .filter { it in snapshot.quota || it !in snapshot.whitelist }
                 .toSet()
             // 先记账再动 OS 状态（同 curfewSweep 的崩溃安全顺序）
@@ -494,8 +630,8 @@ class TimeGuardService : Service() {
             // 挂起幂等每 tick 补；强杀 hide 脉冲较重，按间隔节流（失明期探测不到目标，只能盲杀全量）
             withContext(Dispatchers.IO) {
                 lock.setPackagesSuspended(targets, true)
-                if (now - lastPunishKill >= PUNISH_KILL_INTERVAL_MS) {
-                    lastPunishKill = now
+                if (elapsed - lastPunishKill >= PUNISH_KILL_INTERVAL_MS) {
+                    lastPunishKill = elapsed
                     forceStopTracked(targets)
                 }
             }
@@ -520,6 +656,7 @@ class TimeGuardService : Service() {
      */
     private suspend fun enforceSchedule(
         now: Long,
+        elapsed: Long,
         interactive: Boolean,
         snapshot: UsageSnapshot,
         quotaSuspended: Set<String>,
@@ -546,10 +683,10 @@ class TimeGuardService : Service() {
         }
         // 持续收口：时段外应用仍在跑（挂起杀不掉存量前台服务）→ 节流强杀
         val offenders = blocked.intersect(fgsRunning + visiblePkgs)
-        val due = offenders.filter { now - (lastPoliceKill[it] ?: 0L) >= POLICE_KILL_COOLDOWN_MS }
+        val due = offenders.filter { elapsed - (lastPoliceKill[it] ?: NEVER) >= POLICE_KILL_COOLDOWN_MS }
         val targets = dropDeadTargets(due)
         if (targets.isNotEmpty()) {
-            targets.forEach { lastPoliceKill[it] = now }
+            targets.forEach { lastPoliceKill[it] = elapsed }
             withContext(Dispatchers.IO) { forceStopTracked(targets) }
         }
         val blockedVisible = blocked.intersect(visiblePkgs)
@@ -569,9 +706,14 @@ class TimeGuardService : Service() {
      * 2. 后台还挂着前台服务的第三方（典型 = 后台播放器，无法归因计时）→ 强杀。
      * 家长临时退出锁定期间暂停，避免误杀家长正常使用的应用。
      */
-    private suspend fun police(now: Long, interactive: Boolean, snapshot: UsageSnapshot) {
+    private suspend fun police(
+        now: Long,
+        elapsed: Long,
+        interactive: Boolean,
+        snapshot: UsageSnapshot,
+    ) {
         if (snapshot.guardPaused || !lock.isDeviceOwner) return
-        val victims = cachedVictims(now)
+        val victims = cachedVictims(elapsed)
         val visible = visiblePkgs
         val offenders = mutableSetOf<String>()
         // 分屏下可见的每个包都要判定：只看最后 resume 的那个会放过并排跑着的非白名单应用
@@ -580,11 +722,14 @@ class TimeGuardService : Service() {
             offenders += visibleOffenders
             if (interactive) kickToLauncher()
         }
-        offenders += victims.intersect(fgsRunning) - visible
-        val due = offenders.filter { now - (lastPoliceKill[it] ?: 0L) >= POLICE_KILL_COOLDOWN_MS }
+        // 后台前台服务这一类要减白名单：不减的话孩子切到别的应用时微信会被强杀（收不到消息）、
+        // DS audio 的下载被打断。这不是绕过漏洞，但是最容易逼家长自己关掉整套管控的失效方式。
+        // 白名单应用的后台播放由配额计时管（activePkgs 的息屏归因），不需要 police 兜。
+        offenders += victims.intersect(fgsRunning) - visible - snapshot.whitelist
+        val due = offenders.filter { elapsed - (lastPoliceKill[it] ?: NEVER) >= POLICE_KILL_COOLDOWN_MS }
         val targets = dropDeadTargets(due)
         if (targets.isEmpty()) return
-        targets.forEach { lastPoliceKill[it] = now }
+        targets.forEach { lastPoliceKill[it] = elapsed }
         withContext(Dispatchers.IO) { forceStopTracked(targets) }
         android.util.Log.i(TAG, "police 强杀: ${targets.joinToString()}")
         audit.record(
@@ -596,25 +741,36 @@ class TimeGuardService : Service() {
 
     // 缓存 5 分钟意味着新安装的应用最长 5 分钟后才进入查杀范围（锁定期装应用本身不可行，可接受），
     // 也隐性封顶了 curfewKillIntervalSec 对「新出现的包」的响应粒度；PM 全量枚举较重，延长缓存省电
-    private suspend fun cachedVictims(now: Long): Set<String> {
-        if (now - victimsCachedAt >= VICTIMS_CACHE_MS) {
+    private suspend fun cachedVictims(elapsed: Long): Set<String> {
+        if (elapsed - victimsCachedAt >= VICTIMS_CACHE_MS) {
             cachedVictims = withContext(Dispatchers.IO) { killableVictims() }
-            victimsCachedAt = now
+            victimsCachedAt = elapsed
         }
         return cachedVictims
     }
 
     /** 可打开应用清单同样按 PM 全量查询，缓存复用同一间隔 */
-    private suspend fun cachedLaunchable(now: Long): Set<String> {
-        if (now - launchableCachedAt >= VICTIMS_CACHE_MS) {
+    private suspend fun cachedLaunchable(elapsed: Long): Set<String> {
+        if (elapsed - launchableCachedAt >= VICTIMS_CACHE_MS) {
             cachedLaunchable = withContext(Dispatchers.IO) { appKiller.launchablePackages() }
-            launchableCachedAt = now
+            launchableCachedAt = elapsed
         }
         return cachedLaunchable
     }
 
     /** 开机清扫：先轻杀全部第三方，再强杀探测到仍活跃的顽固包（前台服务，
      *  strongKillFg=true 时含前台应用）。包枚举与逐包 Binder 调用较重，切到 IO 线程避免卡桌面。 */
+    /**
+     * 开机清扫：先轻杀全部第三方，再强杀探测到仍活跃的顽固包。
+     *
+     * 刻意**不**把轻杀目标交给 `tracker.onKilled`（审查文档 ⑨ 曾建议这么做，实际不能做）：
+     * `killBackgroundProcesses` 对可见进程和带前台服务的进程都杀不掉，把整份 victims 报成
+     * 「已杀」会犯两个方向的错——① 孩子正在前台用的应用被从可见集合抹掉，而它不会再发
+     * RESUMED，计时/踢回/police 一起失明，这是完全逃逸；② 轻杀没杀死的音乐应用被移出
+     * `recentPkgs`，息屏后台播放归因当场失效。轻杀本身没有任何「杀掉了」的可靠信号，
+     * 所以这里的不对称是有意的：残留状态由 [reconcileVisible] 与 [dropDeadTargets] 用真实
+     * 进程状态收尾，那才是唯一可信的真值源。
+     */
     private suspend fun killAllBackground(strongKillFg: Boolean) {
         val fgExtra = if (strongKillFg) visiblePkgs else emptySet()
         withContext(Dispatchers.IO) {
@@ -634,15 +790,20 @@ class TimeGuardService : Service() {
             ),
         )
 
-    /** 受限应用切到前台的那个 tick，弹一次醒目限额通知 */
-    private fun notifyIfNewlyActivated(fg: String?, snapshot: UsageSnapshot, out: TickOutput) {
-        if (fg == null || fg == lastNotifiedPkg) return
-        val quotaMin = snapshot.quota[fg] ?: return
-        if (fg in out.suspended) return
-        val usedSec = out.usedSeconds[fg] ?: 0
-        val bonusSec = out.bonusSeconds[fg] ?: 0
-        val remainingMin = ((quotaMin * 60 + bonusSec - usedSec + 59) / 60).coerceAtLeast(0)
-        quotaNotifier.notifyActivated(fg, quotaMin, remainingMin)
+    /** 受限应用切到前台的那个 tick，弹一次醒目限额提示。按集合逐包判定，分屏两侧都能收到 */
+    private fun notifyIfNewlyActivated(
+        foreground: Set<String>,
+        snapshot: UsageSnapshot,
+        out: TickOutput,
+    ) {
+        (foreground - lastNotifiedPkgs).forEach { pkg ->
+            val quotaMin = snapshot.quota[pkg] ?: return@forEach
+            if (pkg in out.suspended) return@forEach
+            val usedSec = out.usedSeconds[pkg] ?: 0
+            val bonusSec = out.bonusSeconds[pkg] ?: 0
+            val remainingMin = ((quotaMin * 60 + bonusSec - usedSec + 59) / 60).coerceAtLeast(0)
+            quotaNotifier.notifyActivated(pkg, quotaMin, remainingMin)
+        }
     }
 
     private fun warn(pkg: String, remainingMin: Int) {
@@ -678,6 +839,13 @@ class TimeGuardService : Service() {
 
     companion object {
         private const val TAG = "TimeGuard"
+
+        /**
+         * 「从未执行过」的哨兵值，用于全部 elapsedRealtime 基准的节流字段与冷却 map 默认值。
+         * 取负一天：`elapsed - NEVER` 恒大于任何间隔阈值，且离溢出还差得远。
+         * 不能用 0——开机时 elapsedRealtime 本身就很小，0 会被误判成「刚刚执行过」。
+         */
+        private const val NEVER = -24 * 3600_000L
         private const val LEGACY_CHANNEL_ID = "time_guard"
         private const val CHANNEL_ID = "time_guard_v2"
         private const val NOTIF_ID = 1002
@@ -691,6 +859,8 @@ class TimeGuardService : Service() {
         private const val TICK_ERROR_ALERT_THRESHOLD = 3
         private const val DISPATCH_INTERVAL_MS = 60_000L
         private const val KICK_COOLDOWN_MS = 15_000L
+        // 输入法策略复核：跨进程写策略较重，10 分钟一次足够（策略只会因装了新输入法而失效）
+        private const val IME_CHECK_INTERVAL_MS = 10 * 60_000L
 
         // 通讯类应用即使不在白名单也绝不踢回：这些界面有桌面图标，踢回会导致接不了电话、
         // 关不掉闹钟——属于「手机不可用」级别的误伤，安全底线必须留出

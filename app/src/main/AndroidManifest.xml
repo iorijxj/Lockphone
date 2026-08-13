@@ -15,7 +15,9 @@
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
 
+    <!-- allowBackup=false 堵住 vivo 自带备份/恢复导出与改写 DataStore（含 PIN 哈希） -->
     <application
+        android:allowBackup="false"
         android:label="管住逆子的手"
         android:testOnly="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
@@ -25,7 +27,7 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:stateNotNeeded="true"
-            android:configChanges="orientation|screenSize|keyboardHidden">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|fontScale|density|locale|layoutDirection|touchscreen">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

@@ -36,16 +36,23 @@ import java.time.ZoneId
 private const val PIN_BURST_WINDOW_MS = 10 * 60_000L
 private const val PIN_BURST_THRESHOLD = 5
 
-private enum class Screen { LOADING, WIZARD, LAUNCHER, SETTINGS, WHITELIST }
+private enum class Screen { LOADING, WIZARD, LAUNCHER, SETTINGS, WHITELIST, RECOVERY }
 
 class MainActivity : ComponentActivity() {
     private val repo by lazy { SettingsRepository(applicationContext) }
     private val audit by lazy { com.lockphone.audit.AuditLog(applicationContext) }
     private val lock by lazy { LockController(applicationContext) }
     private val appList by lazy { AppListProvider(applicationContext) }
+    // 计数与退避档位都必须落盘：原来 failures 只在内存里，连错 4 次后切深色模式/改字体/
+    // 接蓝牙键盘触发 Activity 重建就清零，可无限「4 连猜」（真机已有 71 次试错记录）。
+    // NonCancellable：写盘不能被 Activity 销毁打断，否则重建后退避照样丢
     private val pinGate = PinGate(
         clock = { System.currentTimeMillis() },
-        onLockedUntilChanged = { ts -> lifecycleScope.launch(kotlinx.coroutines.NonCancellable) { repo.setCooldownUntil(ts) } },
+        onStateChanged = { until, strikes, failures ->
+            lifecycleScope.launch(kotlinx.coroutines.NonCancellable) {
+                repo.setPinLockState(until, strikes, failures)
+            }
+        },
     )
 
     // 临时退出锁定期间置 true，防止 LaunchedEffect 在退出瞬间把锁又加回去；
@@ -85,8 +92,19 @@ class MainActivity : ComponentActivity() {
             BackHandler { /* 锁定桌面吞掉返回键 */ }
 
             LaunchedEffect(Unit) {
-                pinGate.restore(repo.getCooldownUntil())
-                screen = if (repo.isPinSet()) Screen.LAUNCHER else Screen.WIZARD
+                pinGate.restore(
+                    repo.getCooldownUntil(),
+                    repo.getPinLockStrikes(),
+                    repo.getPinPendingFailures(),
+                )
+                // DataStore 损坏时 corruptionHandler 会给出空配置 → isPinSet 为 false。
+                // 直接进向导等于把家长身份送给孩子（自设 PIN 即成为家长），所以用 Device Owner
+                // 状态兜住：DO 存在就说明早已配置过，绝不进向导，改为提示家长用 adb 恢复。
+                screen = when {
+                    repo.isPinSet() -> Screen.LAUNCHER
+                    lock.isDeviceOwner -> Screen.RECOVERY
+                    else -> Screen.WIZARD
+                }
             }
 
             LaunchedEffect(screen, whitelist, resumeTick.value) {
@@ -94,6 +112,13 @@ class MainActivity : ComponentActivity() {
                     lock.applyPolicies(whitelist)
                     lock.enterLockTask(this@MainActivity)
                 }
+            }
+
+            // 输入法麦克风封锁要做 queryIntentServices + 逐输入法一次跨进程策略落盘，
+            // 挂在 applyPolicies 里等于每次 onResume 都跑一遍（踢回频繁时一秒可能多次）。
+            // 它只会因「装了新输入法」而需要重跑，所以按 DO 就绪一次性执行，并切到 IO。
+            LaunchedEffect(Unit) {
+                withContext(kotlinx.coroutines.Dispatchers.IO) { lock.ensureInputMethodPolicies() }
             }
 
             LaunchedEffect(orientationLocked) {
@@ -111,6 +136,8 @@ class MainActivity : ComponentActivity() {
 
             when (screen) {
                 Screen.LOADING -> {}
+                // 配置损坏但 Device Owner 还在：绝不退化成向导（那等于把家长身份送给孩子）
+                Screen.RECOVERY -> com.lockphone.ui.RecoveryScreen()
                 Screen.WIZARD -> WizardScreen(
                     allApps = allApps,
                     onFinish = { pin, selected ->
@@ -123,7 +150,9 @@ class MainActivity : ComponentActivity() {
                 )
                 Screen.LAUNCHER -> LauncherFlow(
                     allApps = allApps,
-                    whitelist = whitelist,
+                    // 拨号/联系人恒许启动（lock task 基线），桌面也必须给出图标——
+                    // 否则孩子看不到入口，等于「能打电话」只存在于策略里
+                    whitelist = whitelist + com.lockphone.admin.BASELINE_LOCK_TASK_PACKAGES,
                     // 桌面置灰含时段外/惩罚挂起的应用
                     quotaSuspended = quotaSuspended + windowSuspendedPkgs + punishSuspendedPkgs,
                     // 门控 enabled/windows：家长刚关开关或删空时段时不等服务下一 tick 就放行

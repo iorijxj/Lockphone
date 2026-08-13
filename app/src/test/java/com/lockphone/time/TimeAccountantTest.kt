@@ -150,4 +150,38 @@ class TimeAccountantTest {
         assertEquals(setOf("com.game"), out.toUnsuspend)
         assertTrue(out.changed)
     }
+
+    @Test
+    fun `时钟回拨到昨天不清零配额`() {
+        val prevDay = day1 - 24 * 3600 * 1000L
+        // 用 != 判跨天时，把时钟拨回昨天就能白拿一整天额度（长时间断电 RTC 复位也会触发）
+        val out = TimeAccountant.tick(
+            input(
+                now = prevDay,
+                used = mapOf("com.game" to 1800),
+                bonus = mapOf("com.game" to 60),
+                suspended = setOf("com.game"),
+            ),
+        )
+        assertEquals(setOf("com.game"), out.suspended)
+        assertTrue(out.toUnsuspend.isEmpty())
+        assertEquals(1800, out.usedSeconds["com.game"])
+        assertEquals(60, out.bonusSeconds["com.game"])
+    }
+
+    @Test
+    fun `时钟回拨到当天更早时刻照常计时`() {
+        val earlier = day1 - 3600 * 1000L
+        val out = TimeAccountant.tick(input(now = earlier, used = mapOf("com.game" to 10)))
+        assertEquals(15, out.usedSeconds["com.game"])
+        assertTrue(out.changed)
+    }
+
+    @Test
+    fun `首次运行 storedDate 为空时正常初始化`() {
+        val out = TimeAccountant.tick(input(date = "", used = mapOf("com.game" to 1800)))
+        assertEquals(day1Date, out.date)
+        assertTrue(out.usedSeconds.isEmpty())
+        assertTrue(out.changed)
+    }
 }

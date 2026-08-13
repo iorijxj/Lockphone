@@ -1,9 +1,11 @@
 package com.lockphone.data
 
 import android.content.Context
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -17,7 +19,14 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
-private val Context.dataStore by preferencesDataStore(name = "lockphone_settings")
+// 损坏时用空配置重建而不是每 tick 抛异常：原行为是守护循环反复抛 CorruptionException、
+// 通知栏仍显示「运行中」，是最坏的失败模式（外表正常、实际全线瘫痪）。
+// 空配置带来的 fail-open（没有 PIN → 进向导 → 孩子自设 PIN 当家长）由 MainActivity 用
+// Device Owner 状态挡住：DO 存在就说明早已配置过，绝不进向导。
+private val Context.dataStore by preferencesDataStore(
+    name = "lockphone_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
 
 private const val MAX_PIN_FAILURES = 100
 
@@ -116,6 +125,8 @@ class SettingsRepository(private val context: Context) {
         val PIN_HASH = stringPreferencesKey("pin_hash")
         val WHITELIST = stringSetPreferencesKey("whitelist")
         val COOLDOWN_UNTIL = longPreferencesKey("cooldown_until")
+        val PIN_LOCK_STRIKES = intPreferencesKey("pin_lock_strikes")
+        val PIN_PENDING_FAILURES = intPreferencesKey("pin_pending_failures")
         val ORIENTATION_LOCKED = booleanPreferencesKey("orientation_locked")
         val VOLUME_LOCKED = booleanPreferencesKey("volume_locked")
         val PIN_FAILURES = stringPreferencesKey("pin_failures")
@@ -185,8 +196,20 @@ class SettingsRepository(private val context: Context) {
     suspend fun getCooldownUntil(): Long =
         context.dataStore.data.first()[Keys.COOLDOWN_UNTIL] ?: 0L
 
-    suspend fun setCooldownUntil(timestamp: Long) {
-        context.dataStore.edit { it[Keys.COOLDOWN_UNTIL] = timestamp }
+    /** PIN 退避档位（已触发过几轮锁定），跨 Activity 重建与重启存活 */
+    suspend fun getPinLockStrikes(): Int =
+        context.dataStore.data.first()[Keys.PIN_LOCK_STRIKES] ?: 0
+
+    /** 本轮已错次数（未到锁定阈值的中间态），丢了就能靠 Activity 重建无限「4 连猜」 */
+    suspend fun getPinPendingFailures(): Int =
+        context.dataStore.data.first()[Keys.PIN_PENDING_FAILURES] ?: 0
+
+    suspend fun setPinLockState(cooldownUntil: Long, strikes: Int, pendingFailures: Int) {
+        context.dataStore.edit {
+            it[Keys.COOLDOWN_UNTIL] = cooldownUntil
+            it[Keys.PIN_LOCK_STRIKES] = strikes
+            it[Keys.PIN_PENDING_FAILURES] = pendingFailures
+        }
     }
 
     val pinFailures: Flow<List<Long>> =
@@ -308,10 +331,15 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    /**
+     * `guardPausedAt` 记的是 `SystemClock.elapsedRealtime()` 而不是墙钟：超时回收是个
+     * 「过了多久」的判断，用墙钟的话时钟一回拨就永久不到期，临时退出变成无限期失效。
+     * 只在同一次开机内有意义即可——fresh boot 会无条件把 `guardPaused` 复位。
+     */
     suspend fun setGuardPaused(paused: Boolean) {
         context.dataStore.edit {
             it[Keys.GUARD_PAUSED] = paused
-            it[Keys.GUARD_PAUSED_AT] = if (paused) System.currentTimeMillis() else 0L
+            it[Keys.GUARD_PAUSED_AT] = if (paused) android.os.SystemClock.elapsedRealtime() else 0L
         }
     }
 

@@ -16,6 +16,17 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import com.lockphone.security.PinGate
 import kotlinx.coroutines.launch
 
+/** 退避最长 2 小时，纯秒数读起来是「请 7200 秒后再试」，按量级换单位 */
+private fun lockHint(remainingMs: Long): String {
+    val seconds = (remainingMs + 999) / 1000
+    val label = when {
+        seconds < 60 -> "$seconds 秒"
+        seconds < 3600 -> "${(seconds + 59) / 60} 分钟"
+        else -> "${(seconds + 3599) / 3600} 小时"
+    }
+    return "错误次数过多，请 $label 后再试"
+}
+
 @Composable
 fun PinDialog(
     title: String,
@@ -48,7 +59,7 @@ fun PinDialog(
             TextButton(onClick = {
                 if (busy) return@TextButton
                 if (!gate.canAttempt()) {
-                    error = "错误次数过多，请 ${gate.remainingLockMs() / 1000} 秒后再试"
+                    error = lockHint(gate.remainingLockMs())
                     return@TextButton
                 }
                 busy = true
@@ -61,7 +72,7 @@ fun PinDialog(
                             gate.recordFailure()
                             pin = ""
                             error = if (gate.canAttempt()) "密码错误"
-                            else "错误次数过多，请 ${gate.remainingLockMs() / 1000} 秒后再试"
+                            else lockHint(gate.remainingLockMs())
                         }
                     } finally {
                         busy = false

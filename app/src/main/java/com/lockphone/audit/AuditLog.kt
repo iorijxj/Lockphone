@@ -26,9 +26,11 @@ class AuditLog(private val context: Context) {
         val clean = detail.replace('|', '/').replace('\n', ' ').take(MAX_DETAIL_LEN)
         context.auditStore.edit { prefs ->
             val existing = decode(prefs[Keys.EVENTS])
-            // 只按类型去重：强杀类事件的 detail 随被杀应用组合变化，带 detail 比较等于不去重，
-            // 会让每 30 秒一条把整表反复重写（DataStore 是全量重写，O(n) 写放大）
-            val duplicate = existing.lastOrNull { it.type == type }
+            // 去重键含 detail：只按类型去重会吞掉可见性——孩子 5 分钟内连开 5 个不同的
+            // 非白名单应用，只留下第一条 SETTINGS_BLOCKED，家长在 21 点汇总里看不到他到底
+            // 试了什么，而这类事件 urgent=false，那条记录就是唯一信息源。
+            // 写放大仍被窗口挡住：强杀类事件的 detail 组合在数分钟内是稳定的，同 key 只记一条。
+            val duplicate = existing.lastOrNull { it.type == type && it.detail == clean }
                 ?.let { nowMillis - it.timestampMillis < DEDUP_WINDOW_MS } ?: false
             if (duplicate) return@edit
             val updated = (existing + AuditEvent(nowMillis, type, clean)).takeLast(MAX_EVENTS)

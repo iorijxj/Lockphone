@@ -43,8 +43,11 @@ object TimeAccountant {
     fun tick(input: TickInput): TickOutput {
         val today = today(input.nowMillis, input.zoneId)
 
-        // 跨天：清零计数与加时、解挂所有因配额挂起的应用
-        if (today != input.storedDate) {
+        // 跨天：清零计数与加时、解挂所有因配额挂起的应用。
+        // 只认「日期前进」（ISO 日期串的字典序即时间序）：用 != 会让时钟回拨也触发清零，
+        // 等于白送一整天额度。回拨时保持昨天的账本继续扣，宁可多扣不可漏扣。
+        // storedDate 为空（首次运行）时 today > "" 成立，正常初始化。
+        if (today > input.storedDate) {
             return TickOutput(
                 date = today,
                 usedSeconds = emptyMap(),

@@ -18,7 +18,13 @@ object KillPlanner {
             .filter { it !in input.exemptPackages }
             .toSet()
 
-    /** 定时清扫节流：距上次清扫是否已满设定间隔（首次 lastSweepMillis=0 立即执行） */
+    /**
+     * 定时清扫节流：距上次清扫是否已满设定间隔。
+     *
+     * 两个时间参数都必须来自同一个单调时钟（`SystemClock.elapsedRealtime()`），且「从未清扫」
+     * 要传一个足够早的哨兵值而不是 0——elapsedRealtime 在开机时本身就很小，传 0 会让开机后
+     * 头几十秒判定为「刚清扫过」，恰好错过开机抢跑窗口。调用方见 `TimeGuardService.NEVER`。
+     */
     fun sweepDue(nowMillis: Long, lastSweepMillis: Long, intervalSeconds: Int): Boolean =
         nowMillis - lastSweepMillis >= intervalSeconds * 1000L
 }

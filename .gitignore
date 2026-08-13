@@ -4,3 +4,5 @@ local.properties
 .idea/
 *.iml
 .kotlin/
+# 装机用的 APK 导出目录（每个包 25MB，不入库；需要时用 gradlew assembleDebug 重建）
+dist/

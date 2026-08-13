@@ -13,6 +13,11 @@ enum class AuditType(val label: String, val urgent: Boolean) {
     GUARD_EXCEPTION("守护循环连续异常", true),
     PARENT_EXIT_TIMEOUT("临时退出超时，已自动恢复锁定", true),
     SETTINGS_BLOCKED("拦截打开系统设置", false),
+    // 默认输入法整包被豁免出查杀范围（杀了没法打字），police/清扫/惩罚都碰不到它。
+    // 它跑到前台等于一个不受限制的联网应用在前台（千问输入法本体带 UC 内核），家长要当场知道
+    EXEMPT_APP_FOREGROUND("查杀豁免应用（默认输入法）跑到前台", true),
+    // 输入法准入清单被系统整体拒绝 = 全部第三方输入法恢复自由，键盘内小游戏/浏览器一起放开
+    INPUT_METHOD_POLICY_FAILED("输入法限制未生效（清单被系统拒绝）", true),
     SCHEDULE_BLOCKED("时段外启动被拦截", false),
     QUOTA_EXCEEDED("应用限额用完已锁定", false),
     CURFEW_SWEEP("锁定期清扫", false),

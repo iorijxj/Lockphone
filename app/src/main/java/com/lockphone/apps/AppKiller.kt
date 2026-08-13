@@ -42,15 +42,25 @@ class AppKiller(private val context: Context, private val lock: LockController) 
      * GET_USAGE_STATS 即可（守护本来就依赖它）。读不到时按最活跃值返回——宁可多留一个幻影
      * 可见包（后果是误扣配额、空踢），也不能把活着的应用抹成隐身（后果是完全逃逸）。
      */
-    fun importance(pkg: String): Int {
-        val method = importanceMethod ?: return ASSUME_ALIVE
+    fun importance(pkg: String): Int = importanceOrNull(pkg) ?: ASSUME_ALIVE
+
+    /**
+     * 同 [importance]，但读不到时返回 null 而不是替一个值。
+     *
+     * 两个方向的兜底不能共用一个默认值：**剔除**幻影可见包时读不到要当「还活着」（宁可误扣
+     * 配额，不可把活着的应用抹成隐身 → 那是完全逃逸）；**补入**屏幕上的包时读不到必须当
+     * 「不在屏幕上」，否则最近用过的 3 个包会被无条件当成一直可见，每 tick 全部扣时间。
+     * 同一个值在两条路上语义相反，所以调用方必须能区分「读到了」和「读不到」。
+     */
+    fun importanceOrNull(pkg: String): Int? {
+        val method = importanceMethod ?: return null
         return runCatching { method.invoke(am, pkg) as Int }.getOrElse {
             // 每 tick 都读，失败只报一次，否则刷屏
             if (!importanceFailureLogged) {
                 importanceFailureLogged = true
                 android.util.Log.w(TAG, "读 $pkg 进程状态失败，进程状态校正已停用", it)
             }
-            ASSUME_ALIVE
+            null
         }
     }
 
@@ -76,7 +86,23 @@ class AppKiller(private val context: Context, private val lock: LockController) 
      *  既进不了踢回判据也进不了查杀名单，一旦跑到前台（应用崩溃/被回收后系统回落）
      *  守护就完全不管，「只显示白名单」当场失效。 */
     fun launchablePackages(): Set<String> =
-        mainActivityPackages(Intent.CATEGORY_LAUNCHER) + mainActivityPackages(Intent.CATEGORY_HOME)
+        mainActivityPackages(Intent.CATEGORY_LAUNCHER) +
+            mainActivityPackages(Intent.CATEGORY_HOME) +
+            installedHighRiskEntries()
+
+    /**
+     * 「有桌面图标」这个判据漏掉了一整类东西：**没有图标、但能被 deeplink 从别的应用拉起的
+     * 系统入口**。真机核实 `com.vivo.hybrid`（快应用引擎）既没有 LAUNCHER 也没有 HOME 活动，
+     * 又是系统包（进不了 killableVictims），于是踢回、police、时段执行三条线全部不触发——
+     * 和 v18 修 `com.bbk.launcher2` 之前完全同构，而它是「免安装小游戏」的宿主进程，
+     * 界面上看不出是快应用。
+     *
+     * 这里只列在本机实际存在的包，避免把不存在的包名塞进判据集合造成误解。
+     */
+    private fun installedHighRiskEntries(): Set<String> {
+        val installed = installedPackages()
+        return HIGH_RISK_SYSTEM_ENTRIES.filterTo(mutableSetOf()) { it in installed }
+    }
 
     private fun mainActivityPackages(category: String): Set<String> =
         context.packageManager
@@ -92,5 +118,12 @@ class AppKiller(private val context: Context, private val lock: LockController) 
     private companion object {
         const val TAG = "AppKiller"
         const val ASSUME_ALIVE = ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+
+        /** 无桌面图标但能被 deeplink 拉起的高危系统入口，详见 [installedHighRiskEntries] */
+        val HIGH_RISK_SYSTEM_ENTRIES = setOf(
+            "com.vivo.hybrid",   // 快应用引擎：免安装小游戏的宿主进程，实测无 LAUNCHER/HOME
+            "com.vivo.browser",
+            "com.android.browser",
+        )
     }
 }
