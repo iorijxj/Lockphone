@@ -79,6 +79,8 @@ data class UsageSnapshot(
     val whitelist: Set<String>,
     /** 家长临时退出锁定期间置 true，持续策略（police）暂停，避免误杀家长在用的应用 */
     val guardPaused: Boolean,
+    /** guardPaused 置 true 的时刻，守护据此超时自动回收；0 = 未暂停 */
+    val guardPausedAt: Long,
     /** 每应用工作日可用时段；无条目 = 全天可用 */
     val weekdayWindows: Map<String, List<TimeWindow>>,
     /** 每应用周末（周六日）可用时段；无条目 = 全天可用 */
@@ -124,6 +126,7 @@ class SettingsRepository(private val context: Context) {
         val CURFEW_KILL_INTERVAL_SEC = intPreferencesKey("curfew_kill_interval_sec")
         val CURFEW_SUSPENDED = stringSetPreferencesKey("curfew_suspended")
         val GUARD_PAUSED = booleanPreferencesKey("guard_paused")
+        val GUARD_PAUSED_AT = longPreferencesKey("guard_paused_at")
         val APP_WINDOWS_WEEKDAY = stringPreferencesKey("app_windows_weekday")
         val APP_WINDOWS_WEEKEND = stringPreferencesKey("app_windows_weekend")
         val WINDOW_SUSPENDED = stringSetPreferencesKey("window_suspended")
@@ -226,6 +229,7 @@ class SettingsRepository(private val context: Context) {
             quota = decodeIntMap(prefs[Keys.APP_QUOTA]),
             whitelist = prefs[Keys.WHITELIST] ?: emptySet(),
             guardPaused = prefs[Keys.GUARD_PAUSED] ?: false,
+            guardPausedAt = prefs[Keys.GUARD_PAUSED_AT] ?: 0L,
             weekdayWindows = decodeWindowsMap(prefs[Keys.APP_WINDOWS_WEEKDAY]),
             weekendWindows = decodeWindowsMap(prefs[Keys.APP_WINDOWS_WEEKEND]),
             windowSuspended = prefs[Keys.WINDOW_SUSPENDED] ?: emptySet(),
@@ -272,7 +276,10 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.data.map { it[Keys.PUNISH_SUSPENDED] ?: emptySet() }
 
     suspend fun setGuardPaused(paused: Boolean) {
-        context.dataStore.edit { it[Keys.GUARD_PAUSED] = paused }
+        context.dataStore.edit {
+            it[Keys.GUARD_PAUSED] = paused
+            it[Keys.GUARD_PAUSED_AT] = if (paused) System.currentTimeMillis() else 0L
+        }
     }
 
     /** 前台服务 tick 后一次性落盘计时状态 */

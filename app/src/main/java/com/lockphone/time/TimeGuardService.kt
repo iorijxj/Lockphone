@@ -6,8 +6,10 @@ import android.app.NotificationManager
 import android.app.Service
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
@@ -20,14 +22,15 @@ import com.lockphone.apps.KillFilterInput
 import com.lockphone.apps.KillPlanner
 import com.lockphone.data.SettingsRepository
 import com.lockphone.data.UsageSnapshot
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.ZoneId
 
 /**
@@ -44,6 +47,7 @@ class TimeGuardService : Service() {
     private lateinit var repo: SettingsRepository
     private lateinit var appKiller: AppKiller
     private lateinit var quotaNotifier: QuotaNotifier
+    private lateinit var floatingHome: com.lockphone.ui.FloatingHomeButton
 
     // 前台包名跨 tick 记忆：仅在收到新的 RESUMED 事件时更新，空窗期保持不变，
     // 从而正确统计「停在应用里不动」的时长，堵住旧方案的绕过口子
@@ -63,6 +67,26 @@ class TimeGuardService : Service() {
     private val lastPoliceKill = mutableMapOf<String, Long>()
     // 惩罚模式全量盲杀节流
     private var lastPunishKill = 0L
+    // 亮屏即时唤醒信号：息屏慢 tick 期间点亮屏幕立刻恢复快 tick
+    @Volatile private var wakeSignal: CompletableDeferred<Unit>? = null
+
+    private val screenOnReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            wakeSignal?.complete(Unit)
+        }
+    }
+
+    /**
+     * 息屏慢 tick 期间开始播放要立刻唤醒：否则后台播放最长 30 秒才被发现，
+     * 比省电改动前的 5 秒明显放宽，削弱「锁屏听歌不耗额度」的封堵。
+     */
+    private val playbackCallback = object : android.media.AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(
+            configs: MutableList<android.media.AudioPlaybackConfiguration>,
+        ) {
+            wakeSignal?.complete(Unit)
+        }
+    }
 
     // 服务是「刚开机」启动的（而非白天被系统杀掉后重建），决定 10 秒清扫是否连前台一起强杀
     private val isFreshBoot: Boolean
@@ -77,6 +101,7 @@ class TimeGuardService : Service() {
         repo = SettingsRepository(applicationContext)
         appKiller = AppKiller(applicationContext, lock)
         quotaNotifier = QuotaNotifier(applicationContext)
+        floatingHome = com.lockphone.ui.FloatingHomeButton(this)
         serviceStartMs = System.currentTimeMillis()
         // 回放起点不早于本次开机时刻：重启后进程全死，重启前的 RESUMED/FGS 事件是脏状态，
         // 混入会把早已不在跑的包留在 fgsRunning，给持续策略制造永久误杀目标
@@ -84,6 +109,8 @@ class TimeGuardService : Service() {
         lastQueryTime = maxOf(serviceStartMs - INITIAL_LOOKBACK_MS, bootTimeMs)
         startForeground(NOTIF_ID, buildNotification())
         com.lockphone.boot.GuardAlarm.schedule(this)
+        registerReceiver(screenOnReceiver, IntentFilter(Intent.ACTION_SCREEN_ON))
+        audio.registerAudioPlaybackCallback(playbackCallback, null)
         scope.launch {
             // 临时退出不跨重启：重启后家长会话已不存在，残留的暂停标志会把持续策略
             // 恰好在最需要的开机空窗期关掉（慢机型上服务可能先于 MainActivity 恢复跑起来）
@@ -113,17 +140,25 @@ class TimeGuardService : Service() {
             } catch (t: Throwable) {
                 android.util.Log.e(TAG, "tick 异常，守护继续", t)
             }
-            delay(TICK_SECONDS * 1000L)
+            // 省电：息屏且无音频播放时没有可计时/可踢回的对象，放慢到 30s；
+            // 亮屏广播会立即打断慢等待恢复 5s 快 tick
+            val idle = !power.isInteractive && !audio.isMusicActive
+            val tickMs = (if (idle) IDLE_TICK_SECONDS else TICK_SECONDS) * 1000L
+            val signal = CompletableDeferred<Unit>()
+            wakeSignal = signal
+            withTimeoutOrNull(tickMs) { signal.await() }
         }
     }
 
     /** 返回下一轮的 firstRun 值 */
     private suspend fun tickOnce(firstRun: Boolean): Boolean {
         refreshForeground()
-        val snapshot = repo.usageSnapshot()
         val interactive = power.isInteractive
         val fg = if (!interactive) null else currentFg?.takeIf { it != packageName }
         val now = System.currentTimeMillis()
+        // 回收要在读快照之前完成，否则本 tick 后续判定仍拿着 guardPaused=true 的旧快照，
+        // 「已恢复锁定」却整轮不执行任何管控
+        val snapshot = recoverIfPauseExpired(repo.usageSnapshot(), now)
 
         val out = TimeAccountant.tick(
             TickInput(
@@ -166,6 +201,10 @@ class TimeGuardService : Service() {
         notifyIfNewlyActivated(fg, snapshot, out)
         lastNotifiedPkg = fg
 
+        // 悬浮返回键：孩子在别的应用里时提供回锁定桌面的入口（HOME 键被 ROM 吞，见 FloatingHomeButton）；
+        // 家长临时退出期间不显示，避免挡住家长操作
+        floatingHome.setVisible(fg != null && !snapshot.guardPaused)
+
         // 开机空窗兜底第二步：启动约 10 秒后（锁定桌面已接管、抢开的应用已退到后台）
         // 强力清杀一轮，把开机空窗期预加载的应用（含带播放服务的）全部杀死
         // 刚开机（含白名单在内全杀，连前台一起，堵开机抢开的一切应用）；
@@ -176,6 +215,21 @@ class TimeGuardService : Service() {
         }
 
         return false
+    }
+
+    /**
+     * 临时退出自动回收：家长退出后忘记回来，锁定会无限期失效（police/惩罚/时段全停、
+     * 桌面落回系统桌面）。超时则重建全套锁定并夺回桌面，返回回收后的新快照。
+     */
+    private suspend fun recoverIfPauseExpired(snapshot: UsageSnapshot, now: Long): UsageSnapshot {
+        val expired = snapshot.guardPaused && snapshot.guardPausedAt > 0 &&
+            now - snapshot.guardPausedAt >= GUARD_PAUSE_TIMEOUT_MS
+        if (!expired) return snapshot
+        repo.setGuardPaused(false)
+        lock.applyPolicies(snapshot.whitelist)
+        kickToLauncher()
+        android.util.Log.i(TAG, "临时退出超时，自动恢复锁定")
+        return repo.usageSnapshot()
     }
 
     private fun refreshForeground() {
@@ -393,8 +447,8 @@ class TimeGuardService : Service() {
         android.util.Log.i(TAG, "police 强杀: ${due.joinToString()}")
     }
 
-    // 缓存 60s 意味着新安装的应用最长 60s 后才进入查杀范围（锁定期装应用本身不可行，可接受），
-    // 也隐性封顶了 curfewKillIntervalSec 调到 10s 时对「新出现的包」的响应粒度
+    // 缓存 5 分钟意味着新安装的应用最长 5 分钟后才进入查杀范围（锁定期装应用本身不可行，可接受），
+    // 也隐性封顶了 curfewKillIntervalSec 对「新出现的包」的响应粒度；PM 全量枚举较重，延长缓存省电
     private suspend fun cachedVictims(now: Long): Set<String> {
         if (now - victimsCachedAt >= VICTIMS_CACHE_MS) {
             cachedVictims = withContext(Dispatchers.IO) { killableVictims() }
@@ -457,6 +511,9 @@ class TimeGuardService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(screenOnReceiver) }
+        runCatching { audio.unregisterAudioPlaybackCallback(playbackCallback) }
+        floatingHome.setVisible(false)
         scope.cancel()
         super.onDestroy()
     }
@@ -469,10 +526,12 @@ class TimeGuardService : Service() {
         private const val CHANNEL_ID = "time_guard_v2"
         private const val NOTIF_ID = 1002
         private const val TICK_SECONDS = 5
+        private const val IDLE_TICK_SECONDS = 30
         private const val BOOT_SWEEP_DELAY_MS = 10_000L
-        private const val VICTIMS_CACHE_MS = 60_000L
+        private const val VICTIMS_CACHE_MS = 300_000L
         private const val POLICE_KILL_COOLDOWN_MS = 30_000L
         private const val PUNISH_KILL_INTERVAL_MS = 30_000L
+        private const val GUARD_PAUSE_TIMEOUT_MS = 15 * 60_000L
 
         // 承载「使用情况访问」等权限开关的系统入口，孩子打开即踢回（家长临时退出期间放行）
         private val SETTINGS_PACKAGES = setOf(
