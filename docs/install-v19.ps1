@@ -1,4 +1,4 @@
-# Lockphone v19 装机脚本（PowerShell，供家长在自己电脑上运行）
+﻿# Lockphone v19 装机脚本（PowerShell，供家长在自己电脑上运行）
 #
 # 用法（在 APK 所在目录打开 PowerShell）：
 #   powershell -ExecutionPolicy Bypass -File .\install-v19.ps1 -Apk .\lockphone-v19-2026-08-13.apk
@@ -11,7 +11,10 @@ param(
     [string]$Adb = ""
 )
 
-$ErrorActionPreference = "Stop"
+# 不能用 Stop：adb 会把 "daemon not running; starting now" 写到 stderr，
+# 配合 2>&1 会被 PowerShell 当成终止错误抛出来（NativeCommandError）。
+# 本脚本的错误处理靠下面显式的 Fail() 和 $LASTEXITCODE 检查。
+$ErrorActionPreference = "Continue"
 
 function Fail($msg) {
     Write-Host ""
@@ -56,6 +59,7 @@ Write-Host "APK: $apkFull"
 
 # ---------- 1. 设备连接 ----------
 Step "检查设备连接"
+& $Adb start-server 2>&1 | Out-Null   # 先预热 daemon，免得启动噪音混进 devices 输出
 $devices = & $Adb devices -l 2>&1 | Out-String
 Write-Host $devices
 if ($devices -match "unauthorized") {
