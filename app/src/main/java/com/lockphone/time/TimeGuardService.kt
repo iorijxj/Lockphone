@@ -707,19 +707,23 @@ class TimeGuardService : Service() {
             repo.setWindowSuspended(blocked + stuck)
             android.util.Log.i(TAG, "时段执行：封锁 $newlyBlocked，恢复 $newlyFree，未解开 $stuck")
         }
-        // 持续收口：时段外应用仍在跑（挂起杀不掉存量前台服务）→ 节流强杀
-        val offenders = blocked.intersect(fgsRunning + visiblePkgs)
+        // 持续收口：封锁不再由系统 API 拦启动（见 LockController.setPackagesSuspended），
+        // 桌面只管置灰禁点，从桌面以外的入口拉起全靠这里杀掉并踢回——配额用完的应用同样要收，
+        // 否则超额后再打开就没人管了（原来是靠 suspend 拦住的）
+        val blockedNow = blocked + quotaSuspended
+        val offenders = blockedNow.intersect(fgsRunning + visiblePkgs)
         val due = offenders.filter { elapsed - (lastPoliceKill[it] ?: NEVER) >= POLICE_KILL_COOLDOWN_MS }
         val targets = dropDeadTargets(due)
         if (targets.isNotEmpty()) {
             targets.forEach { lastPoliceKill[it] = elapsed }
             withContext(Dispatchers.IO) { forceStopTracked(targets) }
         }
-        val blockedVisible = blocked.intersect(visiblePkgs)
+        val blockedVisible = blockedNow.intersect(visiblePkgs)
         if (interactive && blockedVisible.isNotEmpty()) {
             kickToLauncher()
             val names = blockedVisible.joinToString { appLabel(this, it) }
-            Toast.makeText(this, "「$names」现在不在可用时段", Toast.LENGTH_LONG).show()
+            val reason = if (blockedVisible.all { it in quotaSuspended }) "今日已用完" else "现在不在可用时段"
+            Toast.makeText(this, "「$names」$reason", Toast.LENGTH_LONG).show()
             audit.record(com.lockphone.audit.AuditType.SCHEDULE_BLOCKED, names, now)
         }
     }

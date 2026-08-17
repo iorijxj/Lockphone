@@ -203,18 +203,16 @@ class LockController(private val context: Context) {
      * 返回是否真的杀掉了——失败时调用方必须继续把该包当成活着的，否则活着的应用会被
      * 从可见集合抹掉且不再发新的 RESUMED，计时/踢回/police 全部失明，等于完全逃逸。
      *
-     * 脉冲结束后要把 hidden 还原成**进来时的值**而不是恒置 false：封锁本身也是 hide
-     * 实现的（见 [setPackagesSuspended]），恒置 false 会让「超额挂起后顺手强杀一次」
-     * 这条既有路径把刚打上的封锁自己解开。
+     * 脉冲结束恒置 false：封锁不再用 hide 实现（见 [setPackagesSuspended]），所以这里
+     * 顺带把任何 hide 残留清掉，不需要还原原值。
      */
     fun forceStopViaHide(pkg: String): Boolean {
         if (!isDeviceOwner || pkg == context.packageName) return false
-        val wasBlocked = isBlocked(pkg)
         return runCatching {
             // hide 返回 false = ROM 拒绝，此时该包实际没被杀，记日志供远程诊断
             val hidden = dpm.setApplicationHidden(admin, pkg, true)
             if (!hidden) android.util.Log.w(TAG, "hide 被拒，无法强杀 $pkg")
-            dpm.setApplicationHidden(admin, pkg, wasBlocked)
+            dpm.setApplicationHidden(admin, pkg, false)
             hidden
         }.getOrElse {
             android.util.Log.w(TAG, "强杀失败 $pkg", it)
@@ -222,47 +220,44 @@ class LockController(private val context: Context) {
         }
     }
 
-    /** 该包当前是否处于封锁态（读不到时按未封锁算，宁可多封一轮也不误报成已封锁） */
-    fun isBlocked(pkg: String): Boolean =
+    /** 该包是否残留在 hide 态（读不到时按没有残留算） */
+    private fun isHidden(pkg: String): Boolean =
         runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)
 
     /**
-     * 批量封锁/解封应用：阻止再次拉起、跨重启保留。绝不封锁本 APP。
+     * 落地封锁状态。绝不封锁本 APP。
      *
-     * **用 hide 而不是 suspend。** 这台 vivo 上 `setPackagesSuspended(false)` 返回空的被拒
-     * 列表（dpm 认定解挂成功），但 `PackageManager` 状态纹丝不动、重启也不恢复，应用一旦被
-     * 挂起就只能靠「卸载重装」救回来——2026-08-17 实测有四个应用这样锁死过，其中一个是配额
-     * 超限触发的，等于配了额度就等着把应用弄坏。`isPackageSuspended` 同时返回 false，连重试
-     * 都无从判断。hide→unhide 这条路一直可靠（强杀功能天天在用）。
+     * **两条系统封锁 API 都不能用**（2026-08-17 实测）：
+     * - `setPackagesSuspended(false)` 返回空的被拒列表（dpm 认定解挂成功），但 `PackageManager`
+     *   状态纹丝不动、重启也不恢复，应用一旦被挂起就只能靠卸载重装救回来。有四个应用这样锁死过，
+     *   其中一个是配额超限触发的——等于配了额度就等着把应用弄坏。
+     * - `setApplicationHidden(true)` 虽然可逆，但会让图标从桌面整个消失、`pm path` 都查不到，
+     *   家长直接以为应用被卸载了。
      *
-     * 代价：被封锁时图标从桌面消失而不是灰显。
+     * 所以封锁改成纯本地实现，不碰系统状态：桌面按挂起集合置灰并禁用点击（`LauncherScreen`），
+     * 已封锁却仍在跑的应用由 [com.lockphone.time.TimeGuardService] 的持续收口强杀 + 踢回桌面。
+     * 好处是可逆、图标可见、不依赖任何 ROM 行为；代价是从桌面以外的入口仍能拉起应用，
+     * 会在下一轮 tick（数秒内）被杀掉踢回。
+     *
+     * 这里只保留解封方向：把历史遗留的 hide 状态清掉，否则早先被 hide 的应用永远不见。
      */
     fun setPackagesSuspended(pkgs: Collection<String>, suspended: Boolean) {
-        if (!isDeviceOwner) return
-        val targets = pkgs.filter { it != context.packageName }
-        if (targets.isEmpty()) return
-        targets.forEach { pkg ->
-            val ok = runCatching { dpm.setApplicationHidden(admin, pkg, suspended) }
-                .getOrElse {
-                    android.util.Log.w(TAG, "封锁($suspended)异常 $pkg", it)
-                    false
-                }
-            if (!ok) android.util.Log.w(TAG, "封锁($suspended)被拒: $pkg")
-        }
+        if (!isDeviceOwner || suspended) return
+        pkgs.filter { it != context.packageName }.forEach { ensureUnhidden(it) }
     }
 
     /**
-     * 解封并核验，返回**仍然没解开**的包，由调用方保留封锁记录、下一轮继续重试。
+     * 解封并核验，返回**仍卡在 hide 态**的包，由调用方保留封锁记录、下一轮继续重试。
      *
      * 解封必须核验而不是发一次就当成功：ROM 可以一边报成功一边不落地（suspend 那套就是这么
      * 坏的，见 [setPackagesSuspended]），而状态一旦被写成「已解封」，就再没有代码路径会回来
-     * 重试，应用从此打不开。
+     * 重试，应用从此打不开。现在封锁本身不动系统状态，这里核验的是历史 hide 残留有没有清掉。
      */
     fun unsuspendVerified(pkgs: Collection<String>): Set<String> {
         val targets = pkgs.filter { it != context.packageName }
         if (!isDeviceOwner || targets.isEmpty()) return emptySet()
         setPackagesSuspended(targets, false)
-        val stuck = targets.filterTo(mutableSetOf()) { isBlocked(it) }
+        val stuck = targets.filterTo(mutableSetOf()) { isHidden(it) }
         if (stuck.isNotEmpty()) android.util.Log.w(TAG, "解封未落地，下轮重试: ${stuck.joinToString()}")
         return stuck
     }
