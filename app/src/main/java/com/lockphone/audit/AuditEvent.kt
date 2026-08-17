@@ -19,6 +19,9 @@ enum class AuditType(val label: String, val urgent: Boolean) {
     // 输入法准入清单被系统整体拒绝 = 全部第三方输入法恢复自由，键盘内小游戏/浏览器一起放开
     INPUT_METHOD_POLICY_FAILED("输入法限制未生效（清单被系统拒绝）", true),
     SCHEDULE_BLOCKED("时段外启动被拦截", false),
+    // 闹钟响铃走 STREAM_ALARM，既不计时也不受时段管控、音量还压不住，是绕开配额听内容的通道。
+    // 真闹钟一两分钟内必被人关掉，持续这么久只可能是拿音频当铃声在听，家长要当场知道
+    ALARM_ABUSE("闹钟持续响铃异常（疑似当播放器用）", true),
     QUOTA_EXCEEDED("应用限额用完已锁定", false),
     CURFEW_SWEEP("锁定期清扫", false),
     POLICE_KILL("强杀越界应用", false),

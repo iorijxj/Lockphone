@@ -124,6 +124,16 @@ class AppKiller(private val context: Context, private val lock: LockController) 
             "com.vivo.hybrid",   // 快应用引擎：免安装小游戏的宿主进程，实测无 LAUNCHER/HOME
             "com.vivo.browser",
             "com.android.browser",
+            // 铃声选择器与文件选择器：闹钟「自定义铃声」的两条入口。前者由 MediaProvider 提供，
+            // 拒掉时钟的存储权限只能让它的列表变空；后者直接浏览文件系统，连 .nomedia 都绕得过，
+            // 是把有声书设成闹钟铃声的最后一条路。真机核实：
+            //   RINGTONE_PICKER  → com.android.providers.media/.RingtonePickerActivity
+            //   GET_CONTENT audio/* → com.android.documentsui/.picker.PickActivity
+            // 这个集合只喂给 launchablePackages → cachedLaunchable → kickIntruders，**只踢回不强杀**
+            // （见 killableVictims 是另一套）。MediaProvider 是媒体系统的核心进程，杀它会连带
+            // 相册/音频/下载全线异常，绝不能进强杀名单。
+            "com.android.providers.media",
+            "com.android.documentsui",
         )
     }
 }

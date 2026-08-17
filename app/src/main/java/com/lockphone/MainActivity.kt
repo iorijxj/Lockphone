@@ -118,7 +118,11 @@ class MainActivity : ComponentActivity() {
             // 挂在 applyPolicies 里等于每次 onResume 都跑一遍（踢回频繁时一秒可能多次）。
             // 它只会因「装了新输入法」而需要重跑，所以按 DO 就绪一次性执行，并切到 IO。
             LaunchedEffect(Unit) {
-                withContext(kotlinx.coroutines.Dispatchers.IO) { lock.ensureInputMethodPolicies() }
+                withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    lock.ensureInputMethodPolicies()
+                    // 时钟的铃声素材封锁同属这类「重策略、只需按事件重跑」的落盘操作
+                    lock.denyExternalAudioForClocks()
+                }
             }
 
             LaunchedEffect(orientationLocked) {

@@ -42,7 +42,36 @@ class MediaPlaybackProbe(
         return playing
     }
 
+    /**
+     * 是否有闹钟音频**真的在出声**；null = 拿不到播放状态，判不了。
+     *
+     * 这条不受 uid 匿名化影响（不需要知道是谁在放，只问有没有 `USAGE_ALARM` 在响），所以比
+     * [playingPackages] 可靠。但必须看播放状态：`activePlaybackConfigurations` 会把 idle 的
+     * 播放器一起交出来（真机 `dumpsys audio` 里 DS audio 就有三个 `state:idle` 的 MediaPlayer），
+     * 只按 usage 过滤会把「装过闹钟播放器」当成「正在响铃」。
+     */
+    fun alarmPlaying(): Boolean? {
+        val getter = playerState ?: return null
+        val configs = runCatching { audio.activePlaybackConfigurations }.getOrNull() ?: return null
+        val alarms = configs.filter { it.audioAttributes.usage == AudioAttributes.USAGE_ALARM }
+        if (alarms.isEmpty()) return false
+        var known = false
+        for (config in alarms) {
+            val state = runCatching { getter.invoke(config) as Int }.getOrNull() ?: continue
+            known = true
+            if (state == PLAYER_STATE_STARTED) return true
+        }
+        return if (known) false else null
+    }
+
+    private val playerState: Method? by lazy(LazyThreadSafetyMode.NONE) {
+        runCatching { AudioPlaybackConfiguration::class.java.getMethod("getPlayerState") }.getOrNull()
+    }
+
     private companion object {
+        /** `AudioPlaybackConfiguration.PLAYER_STATE_STARTED`，@hide 常量只能写死 */
+        const val PLAYER_STATE_STARTED = 2
+
         /** 只认内容类音频：通知音、按键音、导航播报不算「在听」 */
         val MEDIA_USAGES = setOf(
             AudioAttributes.USAGE_MEDIA,

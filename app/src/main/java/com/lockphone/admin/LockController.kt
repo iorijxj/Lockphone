@@ -17,6 +17,13 @@ private const val TAG = "LockController"
 // 千问输入法的麦克风由 denyMicrophoneForInputMethods 永久锁死，只能打字不能语音。
 private val PERMITTED_INPUT_METHODS = setOf("com.qianwen.ime")
 
+// 时钟读本地音频的两条路：API 29 只有 READ_EXTERNAL_STORAGE，READ_MEDIA_AUDIO 是 API 33 的
+// 细分权限——本机时钟在 manifest 里也声明了它，一并拒掉，将来系统升级不必回来补。
+private val RINGTONE_SOURCE_PERMISSIONS = listOf(
+    android.Manifest.permission.READ_EXTERNAL_STORAGE,
+    "android.permission.READ_MEDIA_AUDIO",
+)
+
 /**
  * 不经家长白名单、恒许启动的通讯包。lock task 白名单（[LockController.applyPolicies]）与
  * 踢回豁免（`TimeGuardService.ALWAYS_ALLOWED`）是两套独立机制：只加后者的话，
@@ -106,6 +113,45 @@ class LockController(private val context: Context) {
             .queryIntentServices(Intent("android.view.InputMethod"), 0)
             .map { it.serviceInfo.packageName }
             .toSet()
+
+    /**
+     * 时钟类应用一律拒绝读外部音频，铃声选择器里的本地音乐因此变成空列表。
+     *
+     * 堵的是「把有声书设成闹钟铃声来听故事」：闹钟播放走 `STREAM_ALARM`，既不经过前台计时、
+     * 也不受时段管控，音量还压不住（`VolumeGuardService` 只管 `STREAM_MUSIC`），是一条完全
+     * 绕开配额的通道。真机核实素材现成——DS audio 离线下载了 5.6GB 有声书到公共目录，
+     * 连同「下载」目录共 650 个音频全被媒体库收录，铃声选择器能直接挑。
+     *
+     * **不影响真闹钟**：系统默认铃声是 `content://media/internal/...`（内置音频），不走外部存储。
+     * 实测本机拒掉后时钟不崩，且尽管权限带着 `GRANTED_BY_DEFAULT` 与三个 `RESTRICTION_*_EXEMPT`
+     * 标记，`granted` 仍能落到 false。
+     *
+     * 包名靠 `ACTION_SET_ALARM` 动态解析而不是硬编码：写死包名一旦对不上就是静默整体失效
+     * （同 [PERMITTED_INPUT_METHODS] 那个教训）。返回被处理的包，空集合意味着一个时钟都没解析到，
+     * 调用方必须告警。
+     */
+    fun denyExternalAudioForClocks(): Set<String> {
+        if (!isDeviceOwner) return emptySet()
+        val clocks = clockPackages()
+        clocks.forEach { pkg ->
+            RINGTONE_SOURCE_PERMISSIONS.forEach { perm ->
+                runCatching {
+                    dpm.setPermissionGrantState(
+                        admin,
+                        pkg,
+                        perm,
+                        DevicePolicyManager.PERMISSION_GRANT_STATE_DENIED,
+                    )
+                }.onFailure { android.util.Log.w(TAG, "拒绝 $pkg 的 $perm 失败", it) }
+            }
+        }
+        return clocks
+    }
+
+    private fun clockPackages(): Set<String> =
+        context.packageManager
+            .queryIntentActivities(Intent(android.provider.AlarmClock.ACTION_SET_ALARM), 0)
+            .mapTo(mutableSetOf()) { it.activityInfo.packageName }
 
     /**
      * restricted=true 时只允许 [PERMITTED_INPUT_METHODS] 与系统输入法（系统 IME 无法禁用）；

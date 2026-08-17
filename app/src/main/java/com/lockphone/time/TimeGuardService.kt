@@ -83,6 +83,9 @@ class TimeGuardService : Service() {
     // 把每轮循环换算成「真实经过秒数 + 该区间的活跃包」，替代按 tick 次数记账
     private val tickClock = TickClock()
     private val mediaProbe by lazy { MediaPlaybackProbe(audio, packageManager) }
+    // 本次闹钟响铃的起点与「已报过警」标记（见 watchAlarmAbuse）
+    private var alarmPlayingSince = NEVER
+    private var alarmAbuseReported = false
     // 可杀第三方包缓存（枚举安装包较重，不宜每 tick 两次 PM 全量查询）
     private var cachedVictims: Set<String> = emptySet()
     private var cachedLaunchable: Set<String> = emptySet()
@@ -253,6 +256,7 @@ class TimeGuardService : Service() {
             audit.record(com.lockphone.audit.AuditType.LOCKTASK_LOST, "", now)
         }
         verifyInputMethodPolicyIfDue(now, elapsed, snapshot)
+        watchAlarmAbuse(now, elapsed, snapshot)
         dispatchReportsIfDue(now, elapsed)
         rearmHeartbeatIfDue(elapsed)
 
@@ -388,21 +392,56 @@ class TimeGuardService : Service() {
         if (snapshot.guardPaused || !lock.isDeviceOwner) return
         if (elapsed - lastImeCheck < IME_CHECK_INTERVAL_MS) return
         lastImeCheck = elapsed
-        val (ok, missing) = withContext(Dispatchers.IO) {
+        val (policies, missing) = withContext(Dispatchers.IO) {
             // 顺带把麦克风封锁也补一遍：这是「装了新输入法」的唯一收口点。MainActivity 那次
-            // 只在 Activity 创建时跑，装新输入法后不会自动重跑，新输入法的录音权限会漏封
+            // 只在 Activity 创建时跑，装新输入法后不会自动重跑，新输入法的录音权限会漏封。
+            // 时钟的铃声素材封锁同理：系统升级或时钟更新都可能把权限状态刷回默认
             lock.ensureInputMethodPolicies()
-            lock.setInputMethodsRestricted(true) to lock.missingPermittedInputMethods()
+            val ok = lock.setInputMethodsRestricted(true)
+            val clocks = lock.denyExternalAudioForClocks()
+            (ok to clocks) to lock.missingPermittedInputMethods()
         }
-        if (ok && missing.isEmpty()) return
+        val (ok, clocks) = policies
+        if (ok && missing.isEmpty() && clocks.isNotEmpty()) return
         val detail = buildString {
             if (!ok) append("策略被系统拒绝")
             if (missing.isNotEmpty()) {
                 if (isNotEmpty()) append("；")
                 append("清单内未安装: ${missing.joinToString()}")
             }
+            // 一个时钟都没解析到 = 铃声素材封锁整体没落地，孩子可以拿有声书当闹钟铃声听故事
+            if (clocks.isEmpty()) {
+                if (isNotEmpty()) append("；")
+                append("未解析到时钟应用，铃声素材未封锁")
+            }
         }
         audit.record(com.lockphone.audit.AuditType.INPUT_METHOD_POLICY_FAILED, detail, now)
+    }
+
+    /**
+     * 闹钟滥用兜底：把有声书设成闹钟铃声，就能不耗任何配额听故事——闹钟走 `STREAM_ALARM`，
+     * 不计时、不受时段管控，音量也压不住（[com.lockphone.audio.VolumeGuardService] 只管
+     * `STREAM_MUSIC`）。主力封堵是拒掉时钟读外部音频（见 `LockController.denyExternalAudioForClocks`），
+     * 这里只在那层被绕过时兜底。
+     *
+     * 判据是**持续时长**：真闹钟一两分钟内一定被人关掉，拿它当播放器会连续响很久。
+     *
+     * **只告警不静音**：压 `STREAM_ALARM` 会让真闹钟叫不醒人，代价比漏检大得多。家长收到
+     * 紧急邮件后自己处置。同一次响铃只报一次，别把家长邮箱刷爆。
+     */
+    private suspend fun watchAlarmAbuse(now: Long, elapsed: Long, snapshot: UsageSnapshot) {
+        if (snapshot.guardPaused) return
+        val playing = mediaProbe.alarmPlaying() ?: return
+        if (!playing) {
+            alarmPlayingSince = NEVER
+            alarmAbuseReported = false
+            return
+        }
+        if (alarmPlayingSince == NEVER) alarmPlayingSince = elapsed
+        val heldMs = elapsed - alarmPlayingSince
+        if (alarmAbuseReported || heldMs < ALARM_ABUSE_MS) return
+        alarmAbuseReported = true
+        audit.record(com.lockphone.audit.AuditType.ALARM_ABUSE, "已持续 ${heldMs / 1000} 秒", now)
     }
 
     private fun rearmHeartbeatIfDue(elapsed: Long) {
@@ -889,6 +928,10 @@ class TimeGuardService : Service() {
         private const val TICK_ERROR_ALERT_THRESHOLD = 3
         private const val DISPATCH_INTERVAL_MS = 60_000L
         private const val KICK_COOLDOWN_MS = 15_000L
+
+        // 闹钟连续响这么久就不是在叫人起床了（见 watchAlarmAbuse）。留足赖床余量：
+        // 真闹钟响两分钟没人管的情况存在，但拿它听故事会远超这个量级
+        private const val ALARM_ABUSE_MS = 3 * 60_000L
         // 输入法策略复核：跨进程写策略较重，10 分钟一次足够（策略只会因装了新输入法而失效）
         private const val IME_CHECK_INTERVAL_MS = 10 * 60_000L
 
