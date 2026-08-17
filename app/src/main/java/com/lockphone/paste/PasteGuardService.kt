@@ -9,7 +9,6 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
 import com.lockphone.data.DEFAULT_PASTE_ALLOWED
 import com.lockphone.data.SettingsRepository
-import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -50,9 +49,6 @@ class PasteGuardService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        // TODO(Task 8 删除)：临时诊断录制，用于测 className 与上屏字数
-        probe(event)
-
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> updateForegroundPkg(event)
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> handleTextChanged(event)
@@ -145,14 +141,10 @@ class PasteGuardService : AccessibilityService() {
      * 拿不到或不可编辑再退一步从 rootInActiveWindow 递归找。
      */
     private fun rollback(restoreTo: String) {
-        val (node, path) = findEditableFocusedNode()
-        if (node == null) {
-            probeRollback(path = path, node = null, restoreOk = null, clearOk = null)
-            return
-        }
+        val (node, _) = findEditableFocusedNode()
+        if (node == null) return
         val restoreOk = setText(node, restoreTo)
-        val clearOk = if (!restoreOk) setText(node, "") else null
-        probeRollback(path = path, node = node, restoreOk = restoreOk, clearOk = clearOk)
+        if (!restoreOk) setText(node, "")
         node.recycle()
     }
 
@@ -199,51 +191,7 @@ class PasteGuardService : AccessibilityService() {
 
     override fun onInterrupt() = Unit
 
-    // ---------- 以下为临时诊断代码，Task 8 整块删除 ----------
-
-    private fun probe(event: AccessibilityEvent) {
-        val line = buildString {
-            append(if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) "TEXT " else "WIN  ")
-            append("pkg=").append(event.packageName)
-            append(" cls=").append(event.className)
-            append(" added=").append(event.addedCount)
-            append(" removed=").append(event.removedCount)
-            append(" beforeLen=").append(event.beforeText?.length ?: -1)
-            append(" pwd=").append(event.isPassword)
-        }
-        runCatching {
-            File(filesDir, PROBE_FILE).appendText(line + "\n")
-        }
-    }
-
-    /**
-     * 判定为 Rollback 之后的诊断：只记布尔值/长度/包名/类名，绝不记 restoreTo 或节点文本内容。
-     * path：节点来自哪条路径——findFocus / root_recursive / none（两条都没拿到）。
-     */
-    private fun probeRollback(
-        path: String,
-        node: AccessibilityNodeInfo?,
-        restoreOk: Boolean?,
-        clearOk: Boolean?,
-    ) {
-        val line = buildString {
-            append("ROLLBACK decision=Rollback path=").append(path)
-            if (node != null) {
-                append(" editable=").append(node.isEditable)
-                append(" focused=").append(node.isFocused)
-                append(" pkg=").append(node.packageName)
-                append(" cls=").append(node.className)
-            }
-            append(" restoreOk=").append(restoreOk)
-            append(" clearOk=").append(clearOk)
-        }
-        runCatching {
-            File(filesDir, PROBE_FILE).appendText(line + "\n")
-        }
-    }
-
     private companion object {
-        const val PROBE_FILE = "paste_probe.log"
         const val MAX_SEARCH_DEPTH = 12
         const val CLIPBOARD_PANEL_HINT = "VivoClipboard"
     }
