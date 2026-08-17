@@ -435,7 +435,15 @@ class TimeGuardService : Service() {
                 android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
             )
         }.getOrNull() ?: ""
-        if (enabled.split(':').any { it.equals(PASTE_SERVICE_ID, ignoreCase = true) }) return
+        val masterOn = runCatching {
+            android.provider.Settings.Secure.getInt(
+                contentResolver,
+                android.provider.Settings.Secure.ACCESSIBILITY_ENABLED,
+                0,
+            )
+        }.getOrDefault(0) == 1
+        val listed = enabled.split(':').any { it.trim().equals(PASTE_SERVICE_ID, ignoreCase = true) }
+        if (listed && masterOn) return
 
         val restored = runCatching {
             val next = if (enabled.isBlank()) PASTE_SERVICE_ID else "$enabled:$PASTE_SERVICE_ID"
