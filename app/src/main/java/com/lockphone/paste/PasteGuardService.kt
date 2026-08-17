@@ -13,7 +13,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
 
 /**
@@ -40,11 +41,21 @@ class PasteGuardService : AccessibilityService() {
         if (started) return
         started = true
         repo = SettingsRepository(applicationContext)
-        // collect 内部一旦抛异常，SupervisorJob 下这个协程会静默死掉且没有自动恢复
-        // 路径：allowed/guardPaused 会永久冻结在当时的值。catch 兜底后保持当前值
-        // 不变，不重新抛出。
-        scope.launch { repo.pasteAllowed.catch { }.collect { allowed = it } }
-        scope.launch { repo.guardPaused.catch { }.collect { guardPaused = it } }
+        // 光用 .catch{} 治标不治本：catch 只是把异常吞掉，并不会让流重新订阅
+        // 上游——一旦异常发生，这条流的收集就此终止，字段照样永久冻结在当时的
+        // 值，只是不再有异常痕迹、更难被发现。必须用 retryWhen 重新连接上游才能
+        // 真正恢复收集；延迟 1 秒重试，避免 DataStore 持续损坏时无延迟重试
+        // 打爆 CPU、耗光电池——这台设备要给孩子长期用。
+        scope.launch {
+            repo.pasteAllowed
+                .retryWhen { _, _ -> delay(1000); true }
+                .collect { allowed = it }
+        }
+        scope.launch {
+            repo.guardPaused
+                .retryWhen { _, _ -> delay(1000); true }
+                .collect { guardPaused = it }
+        }
     }
 
     override fun onDestroy() {
