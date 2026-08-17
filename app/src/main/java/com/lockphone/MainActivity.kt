@@ -23,6 +23,7 @@ import com.lockphone.time.CurfewPolicy
 import com.lockphone.time.TimeWindow
 import com.lockphone.ui.CurfewScreen
 import com.lockphone.ui.LauncherScreen
+import com.lockphone.ui.MicPermissionScreen
 import com.lockphone.ui.PinDialog
 import com.lockphone.ui.SettingsScreen
 import com.lockphone.ui.TempUnlockDialog
@@ -36,7 +37,7 @@ import java.time.ZoneId
 private const val PIN_BURST_WINDOW_MS = 10 * 60_000L
 private const val PIN_BURST_THRESHOLD = 5
 
-private enum class Screen { LOADING, WIZARD, LAUNCHER, SETTINGS, WHITELIST, RECOVERY }
+private enum class Screen { LOADING, WIZARD, LAUNCHER, SETTINGS, WHITELIST, MIC, RECOVERY }
 
 class MainActivity : ComponentActivity() {
     private val repo by lazy { SettingsRepository(applicationContext) }
@@ -88,6 +89,10 @@ class MainActivity : ComponentActivity() {
             var mailTestResult by remember { mutableStateOf<String?>(null) }
             val scope = rememberCoroutineScope()
             val allApps = remember { appList.launchableApps() }
+            // 枚举全部已装包 + 读权限声明较重，只在进家长界面时算一次
+            val micApps = remember { appList.micDeclaringApps() }
+            val imePackages = remember { appList.inputMethodPackages() }
+            val micAllowed by repo.micAllowed.collectAsState(initial = com.lockphone.data.DEFAULT_MIC_ALLOWED)
 
             BackHandler { /* 锁定桌面吞掉返回键 */ }
 
@@ -227,6 +232,7 @@ class MainActivity : ComponentActivity() {
                     onCurfewKillIntervalChange = { scope.launch { repo.setCurfewKillIntervalSec(it) } },
                     pinFailures = pinFailures,
                     onOpenWhitelist = { screen = Screen.WHITELIST },
+                    onOpenMicPermission = { screen = Screen.MIC },
                     mailConfig = mailConfig,
                     onMailConfigChange = { scope.launch { repo.setMailConfig(it) } },
                     onSendTestMail = {
@@ -260,6 +266,22 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     },
+                )
+                Screen.MIC -> MicPermissionScreen(
+                    apps = micApps,
+                    allowed = micAllowed,
+                    inputMethods = imePackages,
+                    onToggle = { pkg, checked ->
+                        scope.launch {
+                            val next = if (checked) micAllowed + pkg else micAllowed - pkg
+                            repo.setMicAllowed(next)
+                            // 立即落盘策略，不等 10 分钟巡检——家长刚勾上就该能用
+                            withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                lock.applyMicrophonePolicy(next)
+                            }
+                        }
+                    },
+                    onBack = { screen = Screen.SETTINGS },
                 )
                 Screen.WHITELIST -> WhitelistScreen(
                     allApps = allApps,

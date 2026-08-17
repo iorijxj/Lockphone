@@ -104,6 +104,20 @@ data class UsageSnapshot(
     val mediaOnly: Set<String>,
 )
 
+/**
+ * 允许使用麦克风的应用（家长 2026-08-17 拍板）：英语听力要跟读、微信要发语音、
+ * 相机录像少了麦克风就是无声视频、紧急求助涉及安全场景。
+ *
+ * 与应用白名单**独立**：一个应用可以被允许使用，但不允许录音（抖音、豆包、千问都属这类）。
+ * 首次运行时 key 还不存在，直接落到这份默认值，不需要迁移代码。
+ */
+val DEFAULT_MIC_ALLOWED = setOf(
+    "cn.com.langeasy.EasyListen",
+    "com.tencent.mm",
+    "com.android.camera",
+    "com.vivo.sos",
+)
+
 const val DEFAULT_MAIL_RECIPIENT = "iorijxj@163.com"
 const val DEFAULT_DAILY_HOUR = 21
 
@@ -150,6 +164,7 @@ class SettingsRepository(private val context: Context) {
         val WINDOW_SUSPENDED = stringSetPreferencesKey("window_suspended")
         val PUNISH_SUSPENDED = stringSetPreferencesKey("punish_suspended")
         val MEDIA_ONLY_PKGS = stringSetPreferencesKey("media_only_pkgs")
+        val MIC_ALLOWED = stringSetPreferencesKey("mic_allowed")
         val MAIL_ENABLED = booleanPreferencesKey("mail_enabled")
         val MAIL_SENDER = stringPreferencesKey("mail_sender")
         val MAIL_AUTH_CODE = stringPreferencesKey("mail_auth_code")
@@ -254,6 +269,17 @@ class SettingsRepository(private val context: Context) {
     // 因配额被挂起的应用（供桌面置灰、跨天/加时解挂）
     val quotaSuspended: Flow<Set<String>> =
         context.dataStore.data.map { it[Keys.QUOTA_SUSPENDED] ?: emptySet() }
+
+    /** 允许录音的应用，供家长界面观察编辑 */
+    val micAllowed: Flow<Set<String>> =
+        context.dataStore.data.map { it[Keys.MIC_ALLOWED] ?: DEFAULT_MIC_ALLOWED }
+
+    suspend fun micAllowedNow(): Set<String> =
+        context.dataStore.data.first()[Keys.MIC_ALLOWED] ?: DEFAULT_MIC_ALLOWED
+
+    suspend fun setMicAllowed(packages: Set<String>) {
+        context.dataStore.edit { it[Keys.MIC_ALLOWED] = packages }
+    }
 
     suspend fun usageSnapshot(): UsageSnapshot {
         val prefs = context.dataStore.data.first()

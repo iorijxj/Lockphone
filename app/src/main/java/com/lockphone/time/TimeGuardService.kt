@@ -392,11 +392,14 @@ class TimeGuardService : Service() {
         if (snapshot.guardPaused || !lock.isDeviceOwner) return
         if (elapsed - lastImeCheck < IME_CHECK_INTERVAL_MS) return
         lastImeCheck = elapsed
+        val micAllowed = repo.micAllowedNow()
         val (policies, missing) = withContext(Dispatchers.IO) {
             // 顺带把麦克风封锁也补一遍：这是「装了新输入法」的唯一收口点。MainActivity 那次
             // 只在 Activity 创建时跑，装新输入法后不会自动重跑，新输入法的录音权限会漏封。
-            // 时钟的铃声素材封锁同理：系统升级或时钟更新都可能把权限状态刷回默认
+            // 时钟的铃声素材封锁、逐包录音策略同理：系统升级、应用更新、家长退出锁定期间装的新包，
+            // 都可能让权限状态回到默认，这里是唯一的补齐点
             lock.ensureInputMethodPolicies()
+            lock.applyMicrophonePolicy(micAllowed)
             val ok = lock.setInputMethodsRestricted(true)
             val clocks = lock.denyExternalAudioForClocks()
             (ok to clocks) to lock.missingPermittedInputMethods()

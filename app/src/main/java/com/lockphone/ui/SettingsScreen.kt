@@ -56,6 +56,7 @@ fun SettingsScreen(
     onCurfewKillIntervalChange: (Int) -> Unit,
     pinFailures: List<Long>,
     onOpenWhitelist: () -> Unit,
+    onOpenMicPermission: () -> Unit,
     usageAccessGranted: Boolean,
     onOpenUsageAccess: () -> Unit,
     mailConfig: com.lockphone.mail.MailConfig,
@@ -78,6 +79,9 @@ fun SettingsScreen(
         // 入口放在最上面：最常用的一页，别再被后加的区块挤到屏幕外
         Button(onClick = onOpenWhitelist, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
             Text("白名单与限时管理 ＞")
+        }
+        Button(onClick = onOpenMicPermission, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            Text("录音权限管理 ＞")
         }
         if (!usageAccessGranted) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {

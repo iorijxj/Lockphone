@@ -71,6 +71,9 @@ class LockController(private val context: Context) {
         // 访客/多用户是绕过整套管控的干净通道（新用户里没有 lock task、没有守护），
         // 且对家长零影响——这台机器只有一个用户
         dpm.addUserRestriction(admin, UserManager.DISALLOW_USER_SWITCH)
+        // 禁止装应用：孩子装个新录音应用就能绕开逐包录音策略（新装包最迟要等 10 分钟巡检才被覆盖），
+        // 装浏览器、装播放器同理。[temporaryExit] 会临时解掉它，家长退出锁定期间照常能装。
+        dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
         dpm.setAutoTimeRequired(admin, true)
         // 第三方输入法（搜狗/百度等）的键盘工具栏内置浏览器与小游戏，全程不启动 Activity，
         // 守护完全看不见；且输入法包被排除出查杀范围，等于永久豁免区。空列表 = 只允许系统输入法
@@ -113,6 +116,53 @@ class LockController(private val context: Context) {
             .queryIntentServices(Intent("android.view.InputMethod"), 0)
             .map { it.serviceInfo.packageName }
             .toSet()
+
+    /**
+     * 录音权限策略：只有 [allowed] 里的应用能拿麦克风，其余一律 `DENIED`。
+     *
+     * 落地后权限带 `POLICY_FIXED`，孩子在应用内点「允许」会静默失败、在系统设置里也改不回来
+     * ——这正是原来的洞：除输入法外（v17 已固化），其余 25 个声明了录音权限的应用都只是
+     * `granted=false` 而没有策略锁定，点一次「允许」就拿到麦克风。
+     *
+     * 只遍历**声明了该权限**的包（真机 26 个），而不是全部几百个已装包：没声明的包设 `DENIED`
+     * 毫无意义，白白多几百次跨进程落盘。
+     *
+     * 白名单内用 `DEFAULT` 而不是 `GRANTED`：交回系统默认即可保持现状，不去强行代替用户授予。
+     *
+     * **输入法一律拒绝，不受白名单影响**：输入法能看到全部输入内容，再加录音能力风险过高
+     * （见 [denyMicrophoneForInputMethods]）。家长界面上也要禁止勾选。
+     *
+     * 不必拒绝通讯包：真机核实拨号/电话/通话界面/telecom 都不声明 `RECORD_AUDIO`，
+     * 通话音频走系统底层，所以拒麦克风不会影响打电话。
+     *
+     * @return 实际处理过的包，供调用方判断策略是否落到了东西上
+     */
+    fun applyMicrophonePolicy(allowed: Set<String>): Set<String> {
+        if (!isDeviceOwner) return emptySet()
+        val imes = inputMethodPackages()
+        val targets = micDeclaringPackages()
+        targets.forEach { pkg ->
+            val state = if (pkg in allowed && pkg !in imes) {
+                DevicePolicyManager.PERMISSION_GRANT_STATE_DEFAULT
+            } else {
+                DevicePolicyManager.PERMISSION_GRANT_STATE_DENIED
+            }
+            runCatching {
+                dpm.setPermissionGrantState(admin, pkg, android.Manifest.permission.RECORD_AUDIO, state)
+            }.onFailure { android.util.Log.w(TAG, "设置 $pkg 录音权限失败", it) }
+        }
+        return targets
+    }
+
+    /** 声明了录音权限的已装包（不含本 APP）。`targetSdk<23` 的包对运行时权限策略免疫，但真机核实全机仅锁屏一个老包且它不申请录音 */
+    fun micDeclaringPackages(): Set<String> =
+        context.packageManager
+            .getInstalledPackages(PackageManager.GET_PERMISSIONS)
+            .filterTo(mutableSetOf()) {
+                it.packageName != context.packageName &&
+                    it.requestedPermissions?.contains(android.Manifest.permission.RECORD_AUDIO) == true
+            }
+            .mapTo(mutableSetOf()) { it.packageName }
 
     /**
      * 时钟类应用一律拒绝读外部音频，铃声选择器里的本地音乐因此变成空列表。
@@ -216,6 +266,9 @@ class LockController(private val context: Context) {
         if (isDeviceOwner) {
             setPersistentHome(false)
             setInputMethodsRestricted(false)
+            // 家长退出锁定就是为了做平时做不了的事，装应用是其中一件；
+            // 恢复锁定时 applyPolicies 会把这条限制重新加回去
+            dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
         }
         val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
         val other = context.packageManager
