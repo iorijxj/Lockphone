@@ -446,7 +446,14 @@ class TimeGuardService : Service() {
         if (listed && masterOn) return
 
         val restored = runCatching {
-            val next = if (enabled.isBlank()) PASTE_SERVICE_ID else "$enabled:$PASTE_SERVICE_ID"
+            // 服务已在列表里但总开关是 0 也会走到这里（OEM 总开关与服务列表不同步清空）；
+            // tick 是 5 秒一轮，若无条件拼接，一天上万次 tick 会把这个 secure setting
+            // 撑成巨大的重复字符串，所以已命中就不再追加，只补写总开关
+            val next = when {
+                listed -> enabled
+                enabled.isBlank() -> PASTE_SERVICE_ID
+                else -> "$enabled:$PASTE_SERVICE_ID"
+            }
             android.provider.Settings.Secure.putString(
                 contentResolver,
                 android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
