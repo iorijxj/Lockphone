@@ -100,6 +100,8 @@ data class UsageSnapshot(
     val windowSuspended: Set<String>,
     /** 因使用情况访问权限被关而惩罚性挂起的应用（权限恢复按此解挂） */
     val punishSuspended: Set<String>,
+    /** 只在真的出声时才计时的应用（音乐类：挑歌、暂停不该扣配额） */
+    val mediaOnly: Set<String>,
 )
 
 const val DEFAULT_MAIL_RECIPIENT = "iorijxj@163.com"
@@ -147,6 +149,7 @@ class SettingsRepository(private val context: Context) {
         val APP_WINDOWS_WEEKEND = stringPreferencesKey("app_windows_weekend")
         val WINDOW_SUSPENDED = stringSetPreferencesKey("window_suspended")
         val PUNISH_SUSPENDED = stringSetPreferencesKey("punish_suspended")
+        val MEDIA_ONLY_PKGS = stringSetPreferencesKey("media_only_pkgs")
         val MAIL_ENABLED = booleanPreferencesKey("mail_enabled")
         val MAIL_SENDER = stringPreferencesKey("mail_sender")
         val MAIL_AUTH_CODE = stringPreferencesKey("mail_auth_code")
@@ -267,6 +270,7 @@ class SettingsRepository(private val context: Context) {
             weekendWindows = decodeWindowsMap(prefs[Keys.APP_WINDOWS_WEEKEND]),
             windowSuspended = prefs[Keys.WINDOW_SUSPENDED] ?: emptySet(),
             punishSuspended = prefs[Keys.PUNISH_SUSPENDED] ?: emptySet(),
+            mediaOnly = prefs[Keys.MEDIA_ONLY_PKGS] ?: emptySet(),
         )
     }
 

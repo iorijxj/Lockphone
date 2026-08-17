@@ -82,6 +82,7 @@ class TimeGuardService : Service() {
     private var bootSweepDone = false
     // 把每轮循环换算成「真实经过秒数 + 该区间的活跃包」，替代按 tick 次数记账
     private val tickClock = TickClock()
+    private val mediaProbe by lazy { MediaPlaybackProbe(audio, packageManager) }
     // 可杀第三方包缓存（枚举安装包较重，不宜每 tick 两次 PM 全量查询）
     private var cachedVictims: Set<String> = emptySet()
     private var cachedLaunchable: Set<String> = emptySet()
@@ -214,7 +215,7 @@ class TimeGuardService : Service() {
 
         // 记账秒数必须实测：循环间隔会被亮屏广播、后台播放回调提前打断，也会在息屏时
         // 拉长到 IDLE_TICK_SECONDS，按 TICK_SECONDS 常量记会快于/慢于物理时间
-        val window = tickClock.advance(elapsed, activePkgs(interactive))
+        val window = tickClock.advance(elapsed, activePkgs(interactive, snapshot.mediaOnly))
 
         val out = TimeAccountant.tick(
             TickInput(
@@ -482,11 +483,23 @@ class TimeGuardService : Service() {
      * 视为后台播放继续计时，堵住「锁屏听歌不耗额度」的绕过口子。
      * 息屏归因用「最近前台候选 ∩ 有前台服务在跑」精确锁定放歌的那个包——只用并集会把可见集合 +
      * 最近 3 个包一起计时，息屏放一首歌同时扣掉 4 个应用的配额（minSdk 29 保证有 FGS 事件可交）。
+     *
+     * [mediaOnly] 里的应用（音乐类）再按出声与否筛一道：亮屏挑歌、暂停后忘了退出不扣配额。
      */
-    private suspend fun activePkgs(interactive: Boolean): Set<String> {
-        if (interactive) return visiblePkgs + stillOnScreen()
-        if (!audio.isMusicActive) return emptySet()
-        return (tracker.backgroundCandidates - packageName).intersect(fgsRunning)
+    private suspend fun activePkgs(interactive: Boolean, mediaOnly: Set<String>): Set<String> {
+        val active = when {
+            interactive -> visiblePkgs + stillOnScreen()
+            !audio.isMusicActive -> emptySet()
+            else -> (tracker.backgroundCandidates - packageName).intersect(fgsRunning)
+        }
+        // 息屏那条路已经要求在出声，只有亮屏需要再按「仅播放计时」筛一道
+        if (!interactive) return active
+        val idle = MediaGate.idlePackages(
+            candidates = active.intersect(mediaOnly),
+            playing = mediaProbe.playingPackages(),
+            anyAudio = audio.isMusicActive,
+        )
+        return active - idle
     }
 
     /**
