@@ -38,6 +38,8 @@ import com.lockphone.time.TimeWindow
 fun SettingsScreen(
     onChangePin: (String) -> Unit,
     onTemporaryExit: () -> Unit,
+    /** 临时退出锁定并直接落到系统设置页，省掉家长退出后自己找入口 */
+    onOpenSystemSettings: () -> Unit,
     onRelease: () -> Unit,
     onBack: () -> Unit,
     orientationLocked: Boolean,
@@ -96,6 +98,9 @@ fun SettingsScreen(
             }
             Button(onClick = onTemporaryExit) {
                 Text("临时退出锁定")
+            }
+            Button(onClick = onOpenSystemSettings) {
+                Text("系统设置")
             }
             Button(onClick = { showReleaseConfirm = true }) {
                 Text("彻底解除")

@@ -176,6 +176,29 @@ class MainActivity : ComponentActivity() {
                             screen = Screen.LAUNCHER
                         }
                     },
+                    onOpenSystemSettings = {
+                        scope.launch {
+                            audit.record(com.lockphone.audit.AuditType.PARENT_EXIT)
+                            // 与 onTemporaryExit 同样先落盘暂停标志：系统设置不在 lock task 白名单，
+                            // 也会被 kickIntruders 当入侵者踢回（审计里的 SETTINGS_BLOCKED 就是它），
+                            // 不先暂停守护就会刚打开又被弹回来
+                            repo.setGuardPaused(true)
+                            lockPaused.value = true
+                            lock.temporaryExit(this@MainActivity)
+                            // temporaryExit 会切到系统桌面，此时本 Activity 已不在前台，需要 NEW_TASK
+                            runCatching {
+                                startActivity(
+                                    Intent(android.provider.Settings.ACTION_SETTINGS)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            }.onFailure {
+                                android.widget.Toast
+                                    .makeText(this@MainActivity, "打开系统设置失败，已临时退出锁定", android.widget.Toast.LENGTH_LONG)
+                                    .show()
+                            }
+                            screen = Screen.LAUNCHER
+                        }
+                    },
                     onRelease = {
                         lockPaused.value = true
                         // 与 onTemporaryExit 同样先落盘暂停标志：stopLockTask 与 clearDeviceOwner
