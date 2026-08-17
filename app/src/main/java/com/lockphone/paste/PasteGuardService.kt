@@ -1,6 +1,8 @@
 package com.lockphone.paste
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityEvent
@@ -77,7 +79,24 @@ class PasteGuardService : AccessibilityService() {
         val windowList = windows
         val isAppWindow = windowList.any { it.id == windowId && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
         windowList.forEach { it.recycle() }
-        if (isAppWindow) foregroundPkg = pkg
+        if (isAppWindow && pkg != foregroundPkg) {
+            foregroundPkg = pkg
+            clearClipboardIfBlocked(pkg)
+        }
+    }
+
+    /**
+     * 前台切到非放行应用就清剪贴板。Android 10 只限制**读**剪贴板、不限制写，
+     * 后台调 clearPrimaryClip 实测有效（见 spec 的可行性实测结论），
+     * 不需要悬浮窗提权，也不需要拉起透明 Activity。
+     */
+    private fun clearClipboardIfBlocked(pkg: String) {
+        if (guardPaused) return
+        if (pkg == packageName || pkg in allowed) return
+        runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.clearPrimaryClip()
+        }
     }
 
     /**
