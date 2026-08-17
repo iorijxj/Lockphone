@@ -231,6 +231,15 @@ class TimeGuardService : Service() {
             ),
         )
 
+        // 重启兜底：首轮重新套用仍处挂起态的应用（含时段/惩罚挂起），并强杀防止重启后进程复活。
+        // 必须排在 enforceSchedule 之前：它拿的是本轮开头的快照，放在后面会把 enforceSchedule
+        // 刚按当前时段解封的包又封回去，而记录已写成「已解封」，此后再没有路径会解开它
+        if (firstRun) {
+            val allSuspended = out.suspended + snapshot.windowSuspended + snapshot.punishSuspended
+            allSuspended.forEach { lock.setPackageSuspended(it, true) }
+            forceStopTracked(allSuspended)
+        }
+
         // 用 tick 计算后的配额挂起集（含本轮刚超额的）做 curfew 解挂排除，避免时序上误解挂
         handleCurfew(now, elapsed, interactive, out.suspended, snapshot)
         police(now, elapsed, interactive, snapshot)
@@ -246,13 +255,6 @@ class TimeGuardService : Service() {
         verifyInputMethodPolicyIfDue(now, elapsed, snapshot)
         dispatchReportsIfDue(now, elapsed)
         rearmHeartbeatIfDue(elapsed)
-
-        // 重启兜底：首轮重新套用仍处挂起态的应用（含时段/惩罚挂起），并强杀防止重启后进程复活
-        if (firstRun) {
-            val allSuspended = out.suspended + snapshot.windowSuspended + snapshot.punishSuspended
-            allSuspended.forEach { lock.setPackageSuspended(it, true) }
-            forceStopTracked(allSuspended)
-        }
 
         // 跨天解挂只解「仅因配额挂起」的：时段外/惩罚中的应用保持挂起。
         // 解封失败的留在挂起集里，别让账本记成「已解开」而应用其实还打不开——跨天只发生一次，
