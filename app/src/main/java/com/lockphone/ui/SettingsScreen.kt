@@ -57,6 +57,7 @@ fun SettingsScreen(
     pinFailures: List<Long>,
     onOpenWhitelist: () -> Unit,
     onOpenMicPermission: () -> Unit,
+    onOpenPastePermission: () -> Unit,
     usageAccessGranted: Boolean,
     onOpenUsageAccess: () -> Unit,
     mailConfig: com.lockphone.mail.MailConfig,
@@ -82,6 +83,9 @@ fun SettingsScreen(
         }
         Button(onClick = onOpenMicPermission, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
             Text("录音权限管理 ＞")
+        }
+        Button(onClick = onOpenPastePermission, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            Text("粘贴权限管理 ＞")
         }
         if (!usageAccessGranted) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {

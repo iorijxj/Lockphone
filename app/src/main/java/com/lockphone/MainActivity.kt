@@ -24,6 +24,7 @@ import com.lockphone.time.TimeWindow
 import com.lockphone.ui.CurfewScreen
 import com.lockphone.ui.LauncherScreen
 import com.lockphone.ui.MicPermissionScreen
+import com.lockphone.ui.PastePermissionScreen
 import com.lockphone.ui.PinDialog
 import com.lockphone.ui.SettingsScreen
 import com.lockphone.ui.TempUnlockDialog
@@ -37,7 +38,7 @@ import java.time.ZoneId
 private const val PIN_BURST_WINDOW_MS = 10 * 60_000L
 private const val PIN_BURST_THRESHOLD = 5
 
-private enum class Screen { LOADING, WIZARD, LAUNCHER, SETTINGS, WHITELIST, MIC, RECOVERY }
+private enum class Screen { LOADING, WIZARD, LAUNCHER, SETTINGS, WHITELIST, MIC, PASTE, RECOVERY }
 
 class MainActivity : ComponentActivity() {
     private val repo by lazy { SettingsRepository(applicationContext) }
@@ -93,6 +94,7 @@ class MainActivity : ComponentActivity() {
             val micApps = remember { appList.micDeclaringApps() }
             val imePackages = remember { appList.inputMethodPackages() }
             val micAllowed by repo.micAllowed.collectAsState(initial = com.lockphone.data.DEFAULT_MIC_ALLOWED)
+            val pasteAllowed by repo.pasteAllowed.collectAsState(initial = com.lockphone.data.DEFAULT_PASTE_ALLOWED)
 
             BackHandler { /* 锁定桌面吞掉返回键 */ }
 
@@ -233,6 +235,7 @@ class MainActivity : ComponentActivity() {
                     pinFailures = pinFailures,
                     onOpenWhitelist = { screen = Screen.WHITELIST },
                     onOpenMicPermission = { screen = Screen.MIC },
+                    onOpenPastePermission = { screen = Screen.PASTE },
                     mailConfig = mailConfig,
                     onMailConfigChange = { scope.launch { repo.setMailConfig(it) } },
                     onSendTestMail = {
@@ -279,6 +282,16 @@ class MainActivity : ComponentActivity() {
                             withContext(kotlinx.coroutines.Dispatchers.IO) {
                                 lock.applyMicrophonePolicy(next)
                             }
+                        }
+                    },
+                    onBack = { screen = Screen.SETTINGS },
+                )
+                Screen.PASTE -> PastePermissionScreen(
+                    apps = allApps,
+                    allowed = pasteAllowed,
+                    onToggle = { pkg, checked ->
+                        scope.launch {
+                            repo.setPasteAllowed(if (checked) pasteAllowed + pkg else pasteAllowed - pkg)
                         }
                     },
                     onBack = { screen = Screen.SETTINGS },
