@@ -86,22 +86,61 @@ class PasteGuardService : AccessibilityService() {
             guardPaused = guardPaused,
         )
         if (decision !is PasteDetector.Decision.Rollback) return
-        rollback(event.source, decision.restoreTo)
+        rollback(decision.restoreTo)
     }
 
     /**
      * 还原输入框。SET_TEXT 对自绘输入框可能无效，失败则退而求其次清空——
      * 留半段粘贴进去的文字比彻底清空更糟（孩子只需再补几个字）。
+     *
+     * 不用 event.source：实机验证过它可能返回一个过期/占位节点
+     * （isEditable=false、isFocused=false、className=null），对它 SET_TEXT 会返回 true
+     * 但什么也不改。改用 findFocus(FOCUS_INPUT) 拿真正持有输入焦点的节点，
+     * 拿不到或不可编辑再退一步从 rootInActiveWindow 递归找。
      */
-    private fun rollback(node: AccessibilityNodeInfo?, restoreTo: String) {
+    private fun rollback(restoreTo: String) {
+        val (node, path) = findEditableFocusedNode()
         if (node == null) {
-            probeRollback(sourceNull = true)
+            probeRollback(path = path, node = null, restoreOk = null, clearOk = null)
             return
         }
         val restoreOk = setText(node, restoreTo)
         val clearOk = if (!restoreOk) setText(node, "") else null
-        probeRollback(sourceNull = false, node = node, restoreOk = restoreOk, clearOk = clearOk)
+        probeRollback(path = path, node = node, restoreOk = restoreOk, clearOk = clearOk)
         node.recycle()
+    }
+
+    /** 优先 findFocus(FOCUS_INPUT)，不可编辑或拿不到时退一步递归找 */
+    private fun findEditableFocusedNode(): Pair<AccessibilityNodeInfo?, String> {
+        val focusedInput = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focusedInput != null) {
+            if (focusedInput.isEditable) return focusedInput to "findFocus"
+            focusedInput.recycle()
+        }
+        val root = rootInActiveWindow ?: return null to "none"
+        val found = findEditableFocusedRecursive(root, depth = 0)
+        if (found !== root) root.recycle()
+        return found to if (found != null) "root_recursive" else "none"
+    }
+
+    /**
+     * 深度限内递归找第一个可编辑且持有焦点的节点。深度上限防病态布局卡主线程；
+     * 沿途每个 getChild() 拿到的节点用完都要 recycle()，命中的那个例外——它要被
+     * 一路原样传回调用方使用，不能在这里回收。
+     */
+    private fun findEditableFocusedRecursive(node: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
+        if (node.isEditable && node.isFocused) return node
+        if (depth >= MAX_SEARCH_DEPTH) return null
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = findEditableFocusedRecursive(child, depth + 1)
+            if (found != null) {
+                if (found !== child) child.recycle()
+                return found
+            }
+            child.recycle()
+        }
+        return null
     }
 
     private fun setText(node: AccessibilityNodeInfo, text: String): Boolean {
@@ -133,15 +172,16 @@ class PasteGuardService : AccessibilityService() {
 
     /**
      * 判定为 Rollback 之后的诊断：只记布尔值/长度/包名/类名，绝不记 restoreTo 或节点文本内容。
+     * path：节点来自哪条路径——findFocus / root_recursive / none（两条都没拿到）。
      */
     private fun probeRollback(
-        sourceNull: Boolean,
-        node: AccessibilityNodeInfo? = null,
-        restoreOk: Boolean? = null,
-        clearOk: Boolean? = null,
+        path: String,
+        node: AccessibilityNodeInfo?,
+        restoreOk: Boolean?,
+        clearOk: Boolean?,
     ) {
         val line = buildString {
-            append("ROLLBACK decision=Rollback sourceNull=").append(sourceNull)
+            append("ROLLBACK decision=Rollback path=").append(path)
             if (node != null) {
                 append(" editable=").append(node.isEditable)
                 append(" focused=").append(node.isFocused)
@@ -158,5 +198,6 @@ class PasteGuardService : AccessibilityService() {
 
     private companion object {
         const val PROBE_FILE = "paste_probe.log"
+        const val MAX_SEARCH_DEPTH = 12
     }
 }
