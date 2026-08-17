@@ -118,6 +118,12 @@ val DEFAULT_MIC_ALLOWED = setOf(
     "com.vivo.sos",
 )
 
+/**
+ * 允许粘贴的应用。默认空集 = 所有应用都禁止粘贴，家长按需勾选放行。
+ * 只有一份名单且管的是「目的地」——两份名单（来源/目的地）家长要维护两次且语义容易搞混。
+ */
+val DEFAULT_PASTE_ALLOWED = emptySet<String>()
+
 const val DEFAULT_MAIL_RECIPIENT = "iorijxj@163.com"
 const val DEFAULT_DAILY_HOUR = 21
 
@@ -165,6 +171,7 @@ class SettingsRepository(private val context: Context) {
         val PUNISH_SUSPENDED = stringSetPreferencesKey("punish_suspended")
         val MEDIA_ONLY_PKGS = stringSetPreferencesKey("media_only_pkgs")
         val MIC_ALLOWED = stringSetPreferencesKey("mic_allowed")
+        val PASTE_ALLOWED = stringSetPreferencesKey("paste_allowed")
         val MAIL_ENABLED = booleanPreferencesKey("mail_enabled")
         val MAIL_SENDER = stringPreferencesKey("mail_sender")
         val MAIL_AUTH_CODE = stringPreferencesKey("mail_auth_code")
@@ -280,6 +287,24 @@ class SettingsRepository(private val context: Context) {
     suspend fun setMicAllowed(packages: Set<String>) {
         context.dataStore.edit { it[Keys.MIC_ALLOWED] = packages }
     }
+
+    /** 允许粘贴的应用，供家长界面观察编辑 */
+    val pasteAllowed: Flow<Set<String>> =
+        context.dataStore.data.map { it[Keys.PASTE_ALLOWED] ?: DEFAULT_PASTE_ALLOWED }
+
+    suspend fun pasteAllowedNow(): Set<String> =
+        context.dataStore.data.first()[Keys.PASTE_ALLOWED] ?: DEFAULT_PASTE_ALLOWED
+
+    suspend fun setPasteAllowed(packages: Set<String>) {
+        context.dataStore.edit { it[Keys.PASTE_ALLOWED] = packages }
+    }
+
+    /**
+     * 家长是否已临时退出锁定。仓库里原本只有 [UsageSnapshot.guardPaused] 这一个 suspend 读法，
+     * 无障碍服务的事件回调在主线程、不能每次事件去 suspend 读，故这里补一个 Flow 供其缓存。
+     */
+    val guardPaused: Flow<Boolean> =
+        context.dataStore.data.map { it[Keys.GUARD_PAUSED] ?: false }
 
     suspend fun usageSnapshot(): UsageSnapshot {
         val prefs = context.dataStore.data.first()

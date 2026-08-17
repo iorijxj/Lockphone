@@ -1,8 +1,18 @@
 package com.lockphone.paste
 
 import android.accessibilityservice.AccessibilityService
+import android.os.Bundle
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
+import com.lockphone.data.DEFAULT_PASTE_ALLOWED
+import com.lockphone.data.SettingsRepository
 import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * 粘贴管控的唯一事件入口。三层拦截见
@@ -13,16 +23,83 @@ class PasteGuardService : AccessibilityService() {
     /** 当前前台包。面板窗口的 packageName 是 "android"，不能拿它冲掉真正的前台包 */
     private var foregroundPkg: String = ""
 
+    private lateinit var repo: SettingsRepository
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile private var allowed: Set<String> = DEFAULT_PASTE_ALLOWED
+    @Volatile private var guardPaused: Boolean = false
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        repo = SettingsRepository(applicationContext)
+        scope.launch { repo.pasteAllowed.collect { allowed = it } }
+        scope.launch { repo.guardPaused.collect { guardPaused = it } }
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         // TODO(Task 8 删除)：临时诊断录制，用于测 className 与上屏字数
         probe(event)
 
         when (event.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                val pkg = event.packageName?.toString() ?: return
-                if (pkg != "android") foregroundPkg = pkg
-            }
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> updateForegroundPkg(event)
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> handleTextChanged(event)
         }
+    }
+
+    /**
+     * 只认应用窗口（TYPE_APPLICATION）来更新前台包，不能只排除 "android"——
+     * 实机采样证实以下窗口都会以自己的包名触发本事件，若不过滤会把真正的前台包冲掉：
+     * com.qianwen.ime（输入法）、com.vivo.secime.service（输入法）、
+     * com.vivo.upslide（vivo 侧边栏手势，FrameLayout）。
+     */
+    private fun updateForegroundPkg(event: AccessibilityEvent) {
+        val pkg = event.packageName?.toString() ?: return
+        val windowId = event.windowId
+        val isAppWindow = windows.any { w ->
+            val match = w.id == windowId && w.type == AccessibilityWindowInfo.TYPE_APPLICATION
+            w.recycle()
+            match
+        }
+        if (isAppWindow) foregroundPkg = pkg
+    }
+
+    private fun handleTextChanged(event: AccessibilityEvent) {
+        val pkg = event.packageName?.toString() ?: return
+        val decision = PasteDetector.judge(
+            packageName = pkg,
+            selfPackage = packageName,
+            addedCount = event.addedCount,
+            beforeText = event.beforeText?.toString() ?: "",
+            isPassword = event.isPassword,
+            allowed = allowed,
+            guardPaused = guardPaused,
+        )
+        if (decision !is PasteDetector.Decision.Rollback) return
+        rollback(event.source, decision.restoreTo)
+    }
+
+    /**
+     * 还原输入框。SET_TEXT 对自绘输入框可能无效，失败则退而求其次清空——
+     * 留半段粘贴进去的文字比彻底清空更糟（孩子只需再补几个字）。
+     */
+    private fun rollback(node: AccessibilityNodeInfo?, restoreTo: String) {
+        val target = node ?: return
+        val ok = setText(target, restoreTo)
+        if (!ok) setText(target, "")
+        target.recycle()
+    }
+
+    private fun setText(node: AccessibilityNodeInfo, text: String): Boolean {
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        return runCatching { node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }
+            .getOrDefault(false)
     }
 
     override fun onInterrupt() = Unit
