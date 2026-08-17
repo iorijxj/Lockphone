@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 
 /**
@@ -39,8 +40,11 @@ class PasteGuardService : AccessibilityService() {
         if (started) return
         started = true
         repo = SettingsRepository(applicationContext)
-        scope.launch { repo.pasteAllowed.collect { allowed = it } }
-        scope.launch { repo.guardPaused.collect { guardPaused = it } }
+        // collect 内部一旦抛异常，SupervisorJob 下这个协程会静默死掉且没有自动恢复
+        // 路径：allowed/guardPaused 会永久冻结在当时的值。catch 兜底后保持当前值
+        // 不变，不重新抛出。
+        scope.launch { repo.pasteAllowed.catch { }.collect { allowed = it } }
+        scope.launch { repo.guardPaused.catch { }.collect { guardPaused = it } }
     }
 
     override fun onDestroy() {
@@ -122,11 +126,15 @@ class PasteGuardService : AccessibilityService() {
             guardPaused = guardPaused,
         )
         if (decision !is PasteDetector.Decision.Rollback) return
-        rollback(decision.restoreTo)
+        // rollback 有静默失败路径（拿不到可编辑焦点节点；两次 setText 都失败；
+        // 微信对无障碍屏蔽整个节点树，ACTION_SET_TEXT 返回 true 但界面纹丝不动）。
+        // detail 只能是包名或固定字符串，绝不能出现被粘贴的文本内容。
+        val restoredOk = rollback(decision.restoreTo)
+        val detail = if (restoredOk) pkg else "$pkg 还原失败"
         scope.launch {
             runCatching {
                 com.lockphone.audit.AuditLog(applicationContext)
-                    .record(com.lockphone.audit.AuditType.PASTE_BLOCKED, pkg)
+                    .record(com.lockphone.audit.AuditType.PASTE_BLOCKED, detail)
             }
         }
     }
@@ -139,26 +147,28 @@ class PasteGuardService : AccessibilityService() {
      * （isEditable=false、isFocused=false、className=null），对它 SET_TEXT 会返回 true
      * 但什么也不改。改用 findFocus(FOCUS_INPUT) 拿真正持有输入焦点的节点，
      * 拿不到或不可编辑再退一步从 rootInActiveWindow 递归找。
+     *
+     * @return 是否真的还原/清空成功；拿不到节点直接返回 false。
      */
-    private fun rollback(restoreTo: String) {
-        val (node, _) = findEditableFocusedNode()
-        if (node == null) return
+    private fun rollback(restoreTo: String): Boolean {
+        val node = findEditableFocusedNode() ?: return false
         val restoreOk = setText(node, restoreTo)
-        if (!restoreOk) setText(node, "")
+        val clearOk = if (restoreOk) false else setText(node, "")
         node.recycle()
+        return restoreOk || clearOk
     }
 
     /** 优先 findFocus(FOCUS_INPUT)，不可编辑或拿不到时退一步递归找 */
-    private fun findEditableFocusedNode(): Pair<AccessibilityNodeInfo?, String> {
+    private fun findEditableFocusedNode(): AccessibilityNodeInfo? {
         val focusedInput = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (focusedInput != null) {
-            if (focusedInput.isEditable) return focusedInput to "findFocus"
+            if (focusedInput.isEditable) return focusedInput
             focusedInput.recycle()
         }
-        val root = rootInActiveWindow ?: return null to "none"
+        val root = rootInActiveWindow ?: return null
         val found = findEditableFocusedRecursive(root, depth = 0)
         if (found !== root) root.recycle()
-        return found to if (found != null) "root_recursive" else "none"
+        return found
     }
 
     /**

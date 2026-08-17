@@ -454,17 +454,17 @@ class TimeGuardService : Service() {
                 enabled.isBlank() -> PASTE_SERVICE_ID
                 else -> "$enabled:$PASTE_SERVICE_ID"
             }
-            android.provider.Settings.Secure.putString(
+            val ok1 = android.provider.Settings.Secure.putString(
                 contentResolver,
                 android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
                 next,
             )
-            android.provider.Settings.Secure.putInt(
+            val ok2 = android.provider.Settings.Secure.putInt(
                 contentResolver,
                 android.provider.Settings.Secure.ACCESSIBILITY_ENABLED,
                 1,
             )
-            true
+            ok1 && ok2
         }.getOrDefault(false)
 
         if (!restored) {

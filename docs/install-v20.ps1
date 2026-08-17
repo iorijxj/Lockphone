@@ -131,6 +131,7 @@ Write-Host "  ✓ 三项授权已重做"
 & $Adb shell pm grant com.lockphone android.permission.WRITE_SECURE_SETTINGS
 & $Adb shell settings put secure enabled_accessibility_services com.lockphone/com.lockphone.paste.PasteGuardService
 & $Adb shell settings put secure accessibility_enabled 1
+& $Adb shell run-as com.lockphone rm -f files/paste_probe.log 2>$null
 Write-Host "  ✓ 粘贴管控无障碍已授权"
 
 # ---------- 6. 拉起 APP，自动恢复锁定 ----------
