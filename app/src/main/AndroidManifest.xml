@@ -15,6 +15,11 @@
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
 
+    <!-- 无障碍服务被孩子关掉后由守护自己写回，见 TimeGuardService.ensureAccessibility -->
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+
     <!-- allowBackup=false 堵住 vivo 自带备份/恢复导出与改写 DataStore（含 PIN 哈希） -->
     <application
         android:allowBackup="false"
@@ -55,6 +60,19 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="parental_screen_time_control" />
+        </service>
+
+        <service
+            android:name=".paste.PasteGuardService"
+            android:exported="true"
+            android:label="粘贴管控"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/paste_guard_service" />
         </service>
 
         <receiver
