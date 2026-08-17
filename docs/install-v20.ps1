@@ -48,7 +48,7 @@ if (-not $Adb -or -not (Test-Path $Adb)) {
 找不到 adb.exe。请先装 platform-tools：
   https://dl.google.com/android/repository/platform-tools-latest-windows.zip
 解压后把整个 platform-tools 文件夹放到本脚本旁边，再重跑。
-或者手动指定：.\install-v19.ps1 -Adb "D:\path\to\adb.exe"
+或者手动指定：.\install-v20.ps1 -Adb "D:\path\to\adb.exe"
 "@
 }
 Write-Host "adb: $Adb"
