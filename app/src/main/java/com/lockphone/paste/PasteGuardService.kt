@@ -127,6 +127,12 @@ class PasteGuardService : AccessibilityService() {
         )
         if (decision !is PasteDetector.Decision.Rollback) return
         rollback(decision.restoreTo)
+        scope.launch {
+            runCatching {
+                com.lockphone.audit.AuditLog(applicationContext)
+                    .record(com.lockphone.audit.AuditType.PASTE_BLOCKED, pkg)
+            }
+        }
     }
 
     /**

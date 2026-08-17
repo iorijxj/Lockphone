@@ -256,6 +256,7 @@ class TimeGuardService : Service() {
             audit.record(com.lockphone.audit.AuditType.LOCKTASK_LOST, "", now)
         }
         verifyInputMethodPolicyIfDue(now, elapsed, snapshot)
+        ensureAccessibility(snapshot)
         watchAlarmAbuse(now, elapsed, snapshot)
         dispatchReportsIfDue(now, elapsed)
         rearmHeartbeatIfDue(elapsed)
@@ -419,6 +420,41 @@ class TimeGuardService : Service() {
             }
         }
         audit.record(com.lockphone.audit.AuditType.INPUT_METHOD_POLICY_FAILED, detail, now)
+    }
+
+    /**
+     * 无障碍掉了 = 粘贴管控三层全线失效，而本机 ROM 丢弃第三方日志，掉线不会有任何可见痕迹。
+     * 有 WRITE_SECURE_SETTINGS 就直接写回去（孩子在系统设置里关不掉），
+     * 写不回去说明 adb 授权没做，必须走 urgent 审计让家长当场知道。
+     */
+    private suspend fun ensureAccessibility(snapshot: UsageSnapshot) {
+        if (snapshot.guardPaused) return
+        val enabled = runCatching {
+            android.provider.Settings.Secure.getString(
+                contentResolver,
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            )
+        }.getOrNull() ?: ""
+        if (enabled.split(':').any { it.equals(PASTE_SERVICE_ID, ignoreCase = true) }) return
+
+        val restored = runCatching {
+            val next = if (enabled.isBlank()) PASTE_SERVICE_ID else "$enabled:$PASTE_SERVICE_ID"
+            android.provider.Settings.Secure.putString(
+                contentResolver,
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                next,
+            )
+            android.provider.Settings.Secure.putInt(
+                contentResolver,
+                android.provider.Settings.Secure.ACCESSIBILITY_ENABLED,
+                1,
+            )
+            true
+        }.getOrDefault(false)
+
+        if (!restored) {
+            audit.record(com.lockphone.audit.AuditType.ACCESSIBILITY_LOST, "写回失败")
+        }
     }
 
     /**
@@ -937,6 +973,7 @@ class TimeGuardService : Service() {
         private const val ALARM_ABUSE_MS = 3 * 60_000L
         // 输入法策略复核：跨进程写策略较重，10 分钟一次足够（策略只会因装了新输入法而失效）
         private const val IME_CHECK_INTERVAL_MS = 10 * 60_000L
+        private const val PASTE_SERVICE_ID = "com.lockphone/com.lockphone.paste.PasteGuardService"
 
         // 通讯类应用即使不在白名单也绝不踢回：这些界面有桌面图标，踢回会导致接不了电话、
         // 关不掉闹钟——属于「手机不可用」级别的误伤，安全底线必须留出
