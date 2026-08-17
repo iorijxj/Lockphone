@@ -687,18 +687,20 @@ class TimeGuardService : Service() {
         val newlyBlocked = blocked - snapshot.windowSuspended
         val newlyFree = snapshot.windowSuspended - blocked
         if (newlyBlocked.isNotEmpty() || newlyFree.isNotEmpty()) {
-            repo.setWindowSuspended(blocked)
             val curfewSuspended = repo.curfewSnapshot().suspendedByCurfew
             // punish 集合必须现读：同 tick 前面的 guardUsageAccess 可能刚清空它，
             // 用开头的过期 snapshot 会把「惩罚刚解除+时段刚开始」的应用双向互斥成永久挂起
             val freshPunish = repo.usageSnapshot().punishSuspended
             val keep = quotaSuspended + freshPunish + curfewSuspended
-            withContext(Dispatchers.IO) {
+            val stuck = withContext(Dispatchers.IO) {
                 lock.setPackagesSuspended(newlyBlocked, true)
                 forceStopTracked(newlyBlocked)
-                lock.setPackagesSuspended(newlyFree - keep, false)
+                lock.unsuspendVerified(newlyFree - keep)
             }
-            android.util.Log.i(TAG, "时段执行：封锁 $newlyBlocked，恢复 $newlyFree")
+            // 解挂失败的包留在记录里，下一轮 newlyFree 会再算上它继续重试；先写 blocked 再解挂
+            // 会把「以为解开了、其实没解开」的包永久踢出重试范围，应用从此打不开
+            repo.setWindowSuspended(blocked + stuck)
+            android.util.Log.i(TAG, "时段执行：封锁 $newlyBlocked，恢复 $newlyFree，未解开 $stuck")
         }
         // 持续收口：时段外应用仍在跑（挂起杀不掉存量前台服务）→ 节流强杀
         val offenders = blocked.intersect(fgsRunning + visiblePkgs)

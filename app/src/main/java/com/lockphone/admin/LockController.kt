@@ -234,6 +234,35 @@ class LockController(private val context: Context) {
             .onFailure { android.util.Log.w(TAG, "批量挂起($suspended)失败", it) }
     }
 
+    /**
+     * 解挂并核验，返回**仍然没解开**的包。
+     *
+     * 这台 vivo 上实测：`setPackagesSuspended(false)` 返回的被拒列表是空的（dpm 认为解挂成功），
+     * 但 `PackageManager` 状态纹丝不动，重启也不恢复——应用过了可用时段依旧打不开，只能重装。
+     * 所以解挂不能只发一次就当成功：先按 [isPackageSuspended] 核验，没解开的用 hide 脉冲把状态
+     * 冲开再解一次；到这一步还卡着的交回调用方，由它保留挂起记录、下一轮继续重试。
+     */
+    fun unsuspendVerified(pkgs: Collection<String>): Set<String> {
+        val targets = pkgs.filter { it != context.packageName }
+        if (!isDeviceOwner || targets.isEmpty()) return emptySet()
+        setPackagesSuspended(targets, false)
+        val stuck = targets.filter { stillSuspended(it) }
+        if (stuck.isEmpty()) return emptySet()
+        android.util.Log.w(TAG, "解挂未落地，改走 hide 脉冲: ${stuck.joinToString()}")
+        stuck.forEach { pkg ->
+            runCatching {
+                dpm.setApplicationHidden(admin, pkg, true)
+                dpm.setApplicationHidden(admin, pkg, false)
+                dpm.setPackagesSuspended(admin, arrayOf(pkg), false)
+            }.onFailure { android.util.Log.w(TAG, "hide 脉冲解挂失败 $pkg", it) }
+        }
+        return stuck.filterTo(mutableSetOf()) { stillSuspended(it) }
+    }
+
+    /** 读不到状态时按「已解开」算：宁可少重试一轮，也不让包永远留在挂起记录里 */
+    private fun stillSuspended(pkg: String): Boolean =
+        runCatching { dpm.isPackageSuspended(admin, pkg) }.getOrDefault(false)
+
     /** 兜底解除 hide 残留：hide→unhide 脉冲中途进程被杀会把应用留在隐藏态 */
     fun ensureUnhidden(pkg: String) {
         if (!isDeviceOwner || pkg == context.packageName) return
