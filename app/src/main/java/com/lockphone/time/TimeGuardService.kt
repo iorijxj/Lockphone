@@ -80,6 +80,8 @@ class TimeGuardService : Service() {
     private var lastDispatchAt = NEVER
     private var serviceStartElapsed = 0L
     private var bootSweepDone = false
+    // 把每轮循环换算成「真实经过秒数 + 该区间的活跃包」，替代按 tick 次数记账
+    private val tickClock = TickClock()
     // 可杀第三方包缓存（枚举安装包较重，不宜每 tick 两次 PM 全量查询）
     private var cachedVictims: Set<String> = emptySet()
     private var cachedLaunchable: Set<String> = emptySet()
@@ -210,6 +212,10 @@ class TimeGuardService : Service() {
         // 「已恢复锁定」却整轮不执行任何管控
         val snapshot = recoverIfPauseExpired(repo.usageSnapshot(), now, elapsed)
 
+        // 记账秒数必须实测：循环间隔会被亮屏广播、后台播放回调提前打断，也会在息屏时
+        // 拉长到 IDLE_TICK_SECONDS，按 TICK_SECONDS 常量记会快于/慢于物理时间
+        val window = tickClock.advance(elapsed, activePkgs(interactive))
+
         val out = TimeAccountant.tick(
             TickInput(
                 nowMillis = now,
@@ -219,8 +225,8 @@ class TimeGuardService : Service() {
                 bonusSeconds = snapshot.bonus,
                 suspended = snapshot.suspended,
                 quotaMinutes = snapshot.quota,
-                activePkgs = activePkgs(interactive),
-                tickSeconds = TICK_SECONDS,
+                activePkgs = window.pkgs,
+                tickSeconds = window.seconds,
             ),
         )
 

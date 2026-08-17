@@ -14,6 +14,7 @@ data class TickInput(
     val quotaMinutes: Map<String, Int>,
     /** 本 tick 活跃应用集合：亮屏前台应用 + 息屏但仍在后台播放的应用；均不含本 APP */
     val activePkgs: Set<String>,
+    /** 本区间真实经过的秒数（由 TickClock 实测得出，非固定常量） */
     val tickSeconds: Int,
 )
 
@@ -63,7 +64,8 @@ object TimeAccountant {
         // 活跃且配了额、未被挂起的应用才计时（已挂起仍活跃属防御性跳过）
         val counting = input.activePkgs
             .filter { it in input.quotaMinutes && it !in input.suspended }
-        if (counting.isEmpty()) {
+        // 0 秒区间（首轮、或同一毫秒内被连唤两次）不该产生任何变更与写盘
+        if (counting.isEmpty() || input.tickSeconds <= 0) {
             return TickOutput(
                 date = today,
                 usedSeconds = input.usedSeconds,
