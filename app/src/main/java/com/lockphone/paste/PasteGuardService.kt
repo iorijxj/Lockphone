@@ -64,6 +64,12 @@ class PasteGuardService : AccessibilityService() {
      * com.vivo.upslide（vivo 侧边栏手势，FrameLayout）。
      */
     private fun updateForegroundPkg(event: AccessibilityEvent) {
+        // 面板窗口（package=android）不是应用窗口，不会走到下面的 TYPE_APPLICATION
+        // 分支去更新 foregroundPkg，所以面板判定必须放在更新前台包之前单独处理。
+        if (isClipboardPanel(event)) {
+            dismissClipboardPanel()
+            return
+        }
         val pkg = event.packageName?.toString() ?: return
         val windowId = event.windowId
         // 先在全部窗口上判断匹配，再统一 recycle：不依赖 any 的短路语义，
@@ -72,6 +78,21 @@ class PasteGuardService : AccessibilityService() {
         val isAppWindow = windowList.any { it.id == windowId && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
         windowList.forEach { it.recycle() }
         if (isAppWindow) foregroundPkg = pkg
+    }
+
+    /**
+     * vivo 把剪贴板历史做在 system_server 里（窗口 VivoClipboardGridDialog，package=android），
+     * 第三方应用清不掉那份历史，只能在面板弹出来的瞬间把它关掉。
+     */
+    private fun isClipboardPanel(event: AccessibilityEvent): Boolean {
+        if (guardPaused) return false
+        if (foregroundPkg in allowed) return false
+        val cls = event.className?.toString() ?: return false
+        return cls.contains(CLIPBOARD_PANEL_HINT)
+    }
+
+    private fun dismissClipboardPanel() {
+        performGlobalAction(GLOBAL_ACTION_BACK)
     }
 
     private fun handleTextChanged(event: AccessibilityEvent) {
@@ -199,5 +220,6 @@ class PasteGuardService : AccessibilityService() {
     private companion object {
         const val PROBE_FILE = "paste_probe.log"
         const val MAX_SEARCH_DEPTH = 12
+        const val CLIPBOARD_PANEL_HINT = "VivoClipboard"
     }
 }
