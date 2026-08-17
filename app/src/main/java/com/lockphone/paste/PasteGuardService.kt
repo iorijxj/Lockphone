@@ -94,10 +94,14 @@ class PasteGuardService : AccessibilityService() {
      * 留半段粘贴进去的文字比彻底清空更糟（孩子只需再补几个字）。
      */
     private fun rollback(node: AccessibilityNodeInfo?, restoreTo: String) {
-        val target = node ?: return
-        val ok = setText(target, restoreTo)
-        if (!ok) setText(target, "")
-        target.recycle()
+        if (node == null) {
+            probeRollback(sourceNull = true)
+            return
+        }
+        val restoreOk = setText(node, restoreTo)
+        val clearOk = if (!restoreOk) setText(node, "") else null
+        probeRollback(sourceNull = false, node = node, restoreOk = restoreOk, clearOk = clearOk)
+        node.recycle()
     }
 
     private fun setText(node: AccessibilityNodeInfo, text: String): Boolean {
@@ -121,6 +125,31 @@ class PasteGuardService : AccessibilityService() {
             append(" removed=").append(event.removedCount)
             append(" beforeLen=").append(event.beforeText?.length ?: -1)
             append(" pwd=").append(event.isPassword)
+        }
+        runCatching {
+            File(filesDir, PROBE_FILE).appendText(line + "\n")
+        }
+    }
+
+    /**
+     * 判定为 Rollback 之后的诊断：只记布尔值/长度/包名/类名，绝不记 restoreTo 或节点文本内容。
+     */
+    private fun probeRollback(
+        sourceNull: Boolean,
+        node: AccessibilityNodeInfo? = null,
+        restoreOk: Boolean? = null,
+        clearOk: Boolean? = null,
+    ) {
+        val line = buildString {
+            append("ROLLBACK decision=Rollback sourceNull=").append(sourceNull)
+            if (node != null) {
+                append(" editable=").append(node.isEditable)
+                append(" focused=").append(node.isFocused)
+                append(" pkg=").append(node.packageName)
+                append(" cls=").append(node.className)
+            }
+            append(" restoreOk=").append(restoreOk)
+            append(" clearOk=").append(clearOk)
         }
         runCatching {
             File(filesDir, PROBE_FILE).appendText(line + "\n")
