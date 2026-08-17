@@ -195,24 +195,26 @@ class LockController(private val context: Context) {
         }
     }
 
-    /** Device Owner 挂起应用：阻止再次拉起、跨重启保留。绝不挂起本 APP。 */
-    fun setPackageSuspended(pkg: String, suspended: Boolean) {
-        if (!isDeviceOwner || pkg == context.packageName) return
-        dpm.setPackagesSuspended(admin, arrayOf(pkg), suspended)
-    }
+    /** 封锁/解封单个应用；语义与 [setPackagesSuspended] 相同。绝不封锁本 APP。 */
+    fun setPackageSuspended(pkg: String, suspended: Boolean) = setPackagesSuspended(listOf(pkg), suspended)
 
     /**
      * hide→unhide 脉冲：hide 会对包执行等效 force-stop，能杀掉带前台服务的进程。
      * 返回是否真的杀掉了——失败时调用方必须继续把该包当成活着的，否则活着的应用会被
      * 从可见集合抹掉且不再发新的 RESUMED，计时/踢回/police 全部失明，等于完全逃逸。
+     *
+     * 脉冲结束后要把 hidden 还原成**进来时的值**而不是恒置 false：封锁本身也是 hide
+     * 实现的（见 [setPackagesSuspended]），恒置 false 会让「超额挂起后顺手强杀一次」
+     * 这条既有路径把刚打上的封锁自己解开。
      */
     fun forceStopViaHide(pkg: String): Boolean {
         if (!isDeviceOwner || pkg == context.packageName) return false
+        val wasBlocked = isBlocked(pkg)
         return runCatching {
             // hide 返回 false = ROM 拒绝，此时该包实际没被杀，记日志供远程诊断
             val hidden = dpm.setApplicationHidden(admin, pkg, true)
             if (!hidden) android.util.Log.w(TAG, "hide 被拒，无法强杀 $pkg")
-            dpm.setApplicationHidden(admin, pkg, false)
+            dpm.setApplicationHidden(admin, pkg, wasBlocked)
             hidden
         }.getOrElse {
             android.util.Log.w(TAG, "强杀失败 $pkg", it)
@@ -220,48 +222,50 @@ class LockController(private val context: Context) {
         }
     }
 
-    /** 批量挂起/解挂；dpm 返回被拒包列表，记日志供远程诊断 */
+    /** 该包当前是否处于封锁态（读不到时按未封锁算，宁可多封一轮也不误报成已封锁） */
+    fun isBlocked(pkg: String): Boolean =
+        runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)
+
+    /**
+     * 批量封锁/解封应用：阻止再次拉起、跨重启保留。绝不封锁本 APP。
+     *
+     * **用 hide 而不是 suspend。** 这台 vivo 上 `setPackagesSuspended(false)` 返回空的被拒
+     * 列表（dpm 认定解挂成功），但 `PackageManager` 状态纹丝不动、重启也不恢复，应用一旦被
+     * 挂起就只能靠「卸载重装」救回来——2026-08-17 实测有四个应用这样锁死过，其中一个是配额
+     * 超限触发的，等于配了额度就等着把应用弄坏。`isPackageSuspended` 同时返回 false，连重试
+     * 都无从判断。hide→unhide 这条路一直可靠（强杀功能天天在用）。
+     *
+     * 代价：被封锁时图标从桌面消失而不是灰显。
+     */
     fun setPackagesSuspended(pkgs: Collection<String>, suspended: Boolean) {
         if (!isDeviceOwner) return
-        val targets = pkgs.filter { it != context.packageName }.toTypedArray()
+        val targets = pkgs.filter { it != context.packageName }
         if (targets.isEmpty()) return
-        runCatching { dpm.setPackagesSuspended(admin, targets, suspended) }
-            .onSuccess { failed ->
-                if (failed.isNotEmpty()) {
-                    android.util.Log.w(TAG, "挂起($suspended)被拒: ${failed.joinToString()}")
+        targets.forEach { pkg ->
+            val ok = runCatching { dpm.setApplicationHidden(admin, pkg, suspended) }
+                .getOrElse {
+                    android.util.Log.w(TAG, "封锁($suspended)异常 $pkg", it)
+                    false
                 }
-            }
-            .onFailure { android.util.Log.w(TAG, "批量挂起($suspended)失败", it) }
+            if (!ok) android.util.Log.w(TAG, "封锁($suspended)被拒: $pkg")
+        }
     }
 
     /**
-     * 解挂并核验，返回**仍然没解开**的包。
+     * 解封并核验，返回**仍然没解开**的包，由调用方保留封锁记录、下一轮继续重试。
      *
-     * 这台 vivo 上实测：`setPackagesSuspended(false)` 返回的被拒列表是空的（dpm 认为解挂成功），
-     * 但 `PackageManager` 状态纹丝不动，重启也不恢复——应用过了可用时段依旧打不开，只能重装。
-     * 所以解挂不能只发一次就当成功：先按 [isPackageSuspended] 核验，没解开的用 hide 脉冲把状态
-     * 冲开再解一次；到这一步还卡着的交回调用方，由它保留挂起记录、下一轮继续重试。
+     * 解封必须核验而不是发一次就当成功：ROM 可以一边报成功一边不落地（suspend 那套就是这么
+     * 坏的，见 [setPackagesSuspended]），而状态一旦被写成「已解封」，就再没有代码路径会回来
+     * 重试，应用从此打不开。
      */
     fun unsuspendVerified(pkgs: Collection<String>): Set<String> {
         val targets = pkgs.filter { it != context.packageName }
         if (!isDeviceOwner || targets.isEmpty()) return emptySet()
         setPackagesSuspended(targets, false)
-        val stuck = targets.filter { stillSuspended(it) }
-        if (stuck.isEmpty()) return emptySet()
-        android.util.Log.w(TAG, "解挂未落地，改走 hide 脉冲: ${stuck.joinToString()}")
-        stuck.forEach { pkg ->
-            runCatching {
-                dpm.setApplicationHidden(admin, pkg, true)
-                dpm.setApplicationHidden(admin, pkg, false)
-                dpm.setPackagesSuspended(admin, arrayOf(pkg), false)
-            }.onFailure { android.util.Log.w(TAG, "hide 脉冲解挂失败 $pkg", it) }
-        }
-        return stuck.filterTo(mutableSetOf()) { stillSuspended(it) }
+        val stuck = targets.filterTo(mutableSetOf()) { isBlocked(it) }
+        if (stuck.isNotEmpty()) android.util.Log.w(TAG, "解封未落地，下轮重试: ${stuck.joinToString()}")
+        return stuck
     }
-
-    /** 读不到状态时按「已解开」算：宁可少重试一轮，也不让包永远留在挂起记录里 */
-    private fun stillSuspended(pkg: String): Boolean =
-        runCatching { dpm.isPackageSuspended(admin, pkg) }.getOrDefault(false)
 
     /** 兜底解除 hide 残留：hide→unhide 脉冲中途进程被杀会把应用留在隐藏态 */
     fun ensureUnhidden(pkg: String) {

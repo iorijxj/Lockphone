@@ -254,13 +254,16 @@ class TimeGuardService : Service() {
             forceStopTracked(allSuspended)
         }
 
-        // 跨天解挂只解「仅因配额挂起」的：时段外/惩罚中的应用保持挂起
-        (out.toUnsuspend - snapshot.windowSuspended - snapshot.punishSuspended)
-            .forEach { lock.setPackageSuspended(it, false) }
+        // 跨天解挂只解「仅因配额挂起」的：时段外/惩罚中的应用保持挂起。
+        // 解封失败的留在挂起集里，别让账本记成「已解开」而应用其实还打不开——跨天只发生一次，
+        // 记错了就得等家长手动加时才有下一次解封机会
+        val quotaStuck = withContext(Dispatchers.IO) {
+            lock.unsuspendVerified(out.toUnsuspend - snapshot.windowSuspended - snapshot.punishSuspended)
+        }
         out.toSuspend.forEach { enforce(it) }
         out.warns.forEach { (pkg, remainingMin) -> warn(pkg, remainingMin) }
         if (out.changed) {
-            repo.applyUsage(out.date, out.usedSeconds, out.bonusSeconds, out.suspended)
+            repo.applyUsage(out.date, out.usedSeconds, out.bonusSeconds, out.suspended + quotaStuck)
         }
 
         notifyIfNewlyActivated(foreground, snapshot, out)
