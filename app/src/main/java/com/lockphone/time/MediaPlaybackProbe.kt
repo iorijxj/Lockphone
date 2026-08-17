@@ -28,11 +28,16 @@ class MediaPlaybackProbe(
     fun playingPackages(): Set<String>? {
         val getter = clientUid ?: return null
         val configs = runCatching { audio.activePlaybackConfigurations }.getOrNull() ?: return null
+        val media = configs.filter { it.audioAttributes.usage in MEDIA_USAGES }
+        // 真的没人在放媒体音频——这是唯一能确定「全都空闲」的情形
+        if (media.isEmpty()) return emptySet()
         val playing = mutableSetOf<String>()
-        for (config in configs) {
-            if (config.audioAttributes.usage !in MEDIA_USAGES) continue
+        for (config in media) {
             val uid = runCatching { getter.invoke(config) as Int }.getOrNull() ?: return null
-            pm.getPackagesForUid(uid)?.let { playing += it }
+            // 没有 MODIFY_AUDIO_ROUTING（signature 权限，DO 也拿不到）时，拿到的是匿名副本、
+            // uid 被抹成 -1，这里解析不出归属。实测这台 vivo 就是如此：必须回退成 null，
+            // 否则「有人在放但认不出是谁」会被当成「谁都没在放」，音乐类应用放整天一秒不计
+            playing += pm.getPackagesForUid(uid) ?: return null
         }
         return playing
     }
