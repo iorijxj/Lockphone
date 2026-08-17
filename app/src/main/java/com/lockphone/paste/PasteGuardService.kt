@@ -29,8 +29,14 @@ class PasteGuardService : AccessibilityService() {
     @Volatile private var allowed: Set<String> = DEFAULT_PASTE_ALLOWED
     @Volatile private var guardPaused: Boolean = false
 
+    // 无障碍服务在系统重连场景下会重复回调 onServiceConnected；没有这个哨兵，
+    // 每次重连都会在同一个 scope 上再叠加两个 collector 协程，随重连次数线性泄漏。
+    private var started = false
+
     override fun onServiceConnected() {
         super.onServiceConnected()
+        if (started) return
+        started = true
         repo = SettingsRepository(applicationContext)
         scope.launch { repo.pasteAllowed.collect { allowed = it } }
         scope.launch { repo.guardPaused.collect { guardPaused = it } }
@@ -60,11 +66,11 @@ class PasteGuardService : AccessibilityService() {
     private fun updateForegroundPkg(event: AccessibilityEvent) {
         val pkg = event.packageName?.toString() ?: return
         val windowId = event.windowId
-        val isAppWindow = windows.any { w ->
-            val match = w.id == windowId && w.type == AccessibilityWindowInfo.TYPE_APPLICATION
-            w.recycle()
-            match
-        }
+        // 先在全部窗口上判断匹配，再统一 recycle：不依赖 any 的短路语义，
+        // 否则命中项之后、还没被访问到的窗口会被短路跳过、永远不会被回收。
+        val windowList = windows
+        val isAppWindow = windowList.any { it.id == windowId && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        windowList.forEach { it.recycle() }
         if (isAppWindow) foregroundPkg = pkg
     }
 
